@@ -1,57 +1,70 @@
-# Half-Life on the ESP32-P4
+<p align="center">
+  <img src="assets/handheld-hero.jpg" alt="ESP32-P4 handheld with two TK21 sticks" width="900">
+</p>
 
-A port of the [Xash3D FWGS](https://github.com/FWGS/xash3d-fwgs) engine and the
-[hlsdk-portable](https://github.com/FWGS/hlsdk-portable) game code to the ESP32-P4.
-It plays the Half-Life campaign and a practice deathmatch from your own copy of the game
-on a microSD card.
+<h3 align="center">Half-Life on a microcontroller</h3>
 
-This repository holds no game files. You need a legal copy of Half-Life, and you copy its
-`valve` folder to the card yourself.
+<p align="center">
+  Xash3D FWGS and the Half-Life game code, running natively on an ESP32-P4.<br>
+  Your own game files on a microSD card. No PC, no streaming, no emulator.
+</p>
 
-## Features
+<p align="center">
+  <strong><a href="#build">Build</a></strong>
+  &nbsp;·&nbsp;
+  <strong><a href="#play">Play</a></strong>
+  &nbsp;·&nbsp;
+  <strong><a href="#tuning">Tuning</a></strong>
+  &nbsp;·&nbsp;
+  <strong><a href="THIRD_PARTY.md">Licenses</a></strong>
+</p>
 
-- Full campaign from the FWGS main menu: New Game, Load Game, Save, and level transitions.
-- Practice deathmatch against one bot on `frenzy`.
-- Software renderer at 200 x 120 (default), 320 x 192 or 400 x 240, scaled to the panel by the PPA.
-- 22.05 kHz audio through the ES8311 codec, with MP3 soundtrack playback.
-- One or two TK21 analog sticks, plus touch look.
-- Pause menu settings for volume, brightness, look speed, stick sensitivity, dead zone and stick layout. Settings are saved in NVS.
-- The server and client game modules are cross-built to RV32 and loaded with Espressif's ELF loader. The server module is embedded in the firmware by default.
+---
 
-## Hardware
+<h2 align="center">What runs</h2>
 
-- Waveshare ESP32-P4-WIFI6-Touch-LCD-4.3: 480 x 800 MIPI DSI panel (ST7701), GT911 touch.
-- 32 MB flash and PSRAM, ESP32-P4 revision 1.x.
-- microSD card, FAT32 or exFAT.
-- Speaker on the board's ES8311 output.
-- One or two Lonely Binary TK21 stick modules.
+<table align="center">
+  <tr><td><strong>Campaign</strong></td><td>New Game, Load, Save and every level transition, from the stock FWGS menu</td></tr>
+  <tr><td><strong>Deathmatch</strong></td><td>Practice match on <code>frenzy</code> against a bot</td></tr>
+  <tr><td><strong>Renderer</strong></td><td>Software, 200 x 120 up to 400 x 240, scaled to the panel by the P4's PPA</td></tr>
+  <tr><td><strong>Sound</strong></td><td>22 kHz effects and the MP3 soundtrack through the ES8311</td></tr>
+  <tr><td><strong>Game code</strong></td><td>hlsdk-portable cross-built to RV32, loaded as ELF modules on the chip</td></tr>
+  <tr><td><strong>Controls</strong></td><td>One or two TK21 sticks, touch look, a pause menu that saves everything</td></tr>
+</table>
 
-| Stick | X | Y | Buttons | Stick click |
-|---|---|---|---|---|
-| Left (required) | GPIO21 | GPIO22 | GPIO49 | GPIO5 |
-| Right (optional) | GPIO50 | GPIO51 | GPIO52 | GPIO3 |
+<h2 align="center">Hardware</h2>
+
+<table align="center">
+  <thead><tr><th>Part</th><th>Notes</th></tr></thead>
+  <tbody>
+    <tr><td><strong>Waveshare ESP32-P4-WIFI6-Touch-LCD-4.3</strong></td><td>480 x 800 ST7701 panel, GT911 touch, ES8311 speaker</td></tr>
+    <tr><td><strong>Lonely Binary TK21</strong></td><td>Left stick on GPIO 21 / 22 / 49 / 5, optional right on 50 / 51 / 52 / 3</td></tr>
+    <tr><td><strong>microSD</strong></td><td>FAT32 or exFAT, with your <code>valve</code> folder at the root</td></tr>
+  </tbody>
+</table>
+
+<p align="center"><em>No game data lives here or gets downloaded. Bring your own copy of Half-Life.</em></p>
+
+---
 
 ## Build
 
-You need ESP-IDF 5.5.4 with the ESP32-P4 toolchain, CMake, Ninja and Python on PATH. Run
-the commands from the repository root in an ESP-IDF shell.
-
-Get the pinned upstream sources:
+ESP-IDF 5.5.4. The engine, game code and MP3 decoder come from upstream at pinned commits. This repo carries the port and the patches.
 
 ```powershell
-git clone https://github.com/FWGS/xash3d-fwgs.git ../xash3d
+git clone https://github.com/FWGS/xash3d-fwgs ../xash3d
 git -C ../xash3d checkout 11ed246c885d710ca1682370c66ee6594ac2d25a
-git -C ../xash3d submodule update --init --recursive 3rdparty/library_suffix 3rdparty/mainui
+git -C ../xash3d submodule update --init 3rdparty/library_suffix 3rdparty/mainui
 
-git clone https://github.com/FWGS/hlsdk-portable.git ../hlsdk-portable
+git clone https://github.com/FWGS/hlsdk-portable ../hlsdk-portable
 git -C ../hlsdk-portable checkout 89e83b92d561f5ceb11594c2f15e2e1519bc6c36
 git -C ../hlsdk-portable submodule update --init
 
-git clone https://github.com/lieff/minimp3.git ../minimp3
+git clone https://github.com/lieff/minimp3 ../minimp3
 git -C ../minimp3 checkout 142823796ab8efa55e1bf11406028f3be77ecceb
 ```
 
-Cross-build the game modules:
+Game modules, cross-built for the P4:
 
 ```powershell
 git -C ../hlsdk-portable apply (Resolve-Path hlsdk/hlsdk-esp32.patch)
@@ -61,103 +74,63 @@ cmake --build build-hlsdk --target client server
 python half-life/link_hlsdk.py ../hlsdk-portable build-hlsdk build-hlsdk-modules
 ```
 
-Build the app:
+Firmware, then flash:
 
 ```powershell
-$root = (Get-Location).Path
-Push-Location half-life/app
-idf.py -B "$root/build-app" "-D SDKCONFIG=$root/build-app/sdkconfig" "-D LAKESHARK_XASH=$root/../xash3d" "-D LAKESHARK_HL_MODULES=$root/build-hlsdk-modules" "-D LAKESHARK_MINIMP3_DIR=$root/../minimp3" -D LAKESHARK_ENTITY_HISTORY=32 -D LAKESHARK_XASH_PACK_BSP=ON build
-Pop-Location
+$r = (Get-Location).Path
+idf.py -C half-life/app -B "$r/build-app" "-DSDKCONFIG=$r/build-app/sdkconfig" "-DLAKESHARK_XASH=$r/../xash3d" "-DLAKESHARK_HL_MODULES=$r/build-hlsdk-modules" "-DLAKESHARK_MINIMP3_DIR=$r/../minimp3" -DLAKESHARK_ENTITY_HISTORY=32 -DLAKESHARK_XASH_PACK_BSP=ON build
+idf.py -C half-life/app -B "$r/build-app" -p PORT flash
 ```
 
-`LAKESHARK_ENTITY_HISTORY` changes the client ABI. Use the same value for the modules and the app.
+It lands in the factory slot and boots straight into the menu. Saves go to `lakeshark-half-life/valve` on the card.
 
-## Install
+## Play
 
-Flash the bootloader, partition table and app. The app goes in the factory slot at `0x10000`.
+<table>
+  <thead><tr><th></th><th>One stick</th><th>Two sticks</th></tr></thead>
+  <tbody>
+    <tr><td><strong>Move / look</strong></td><td>Stick moves, hold Alt to look</td><td>Left moves, right looks</td></tr>
+    <tr><td><strong>A</strong></td><td>Jump</td><td>Jump</td></tr>
+    <tr><td><strong>B</strong></td><td>Use</td><td>Crouch</td></tr>
+    <tr><td><strong>X</strong></td><td>Fire</td><td>Reload</td></tr>
+    <tr><td><strong>Y</strong></td><td>Reload</td><td>Use</td></tr>
+    <tr><td><strong>RT / LT</strong></td><td></td><td>Fire / alt fire</td></tr>
+    <tr><td><strong>RB, D-pad</strong></td><td></td><td>Weapons, flashlight, walk</td></tr>
+    <tr><td><strong>Stick click</strong></td><td>Crouch</td><td>Crouch / last weapon</td></tr>
+    <tr><td><strong>Start</strong></td><td>Pause, hold for system</td><td>Pause, hold for system</td></tr>
+  </tbody>
+</table>
 
-```powershell
-idf.py -B build-app -p <PORT> flash
-```
+- One finger on the glass looks around.
+- **Pause, Controls** swaps pods and sides. A new layout runs on a 10 second trial; press A to keep it.
+- Stuck with a bad layout? Hold both stick clicks (or stick click and Start) for 3 seconds.
 
-Prepare the microSD card:
+## Tuning
 
-1. Copy the `valve` folder from your Half-Life installation to the root of the card.
-2. Insert the card and power the board.
-
-Saves and configuration go to `lakeshark-half-life/valve` on the card. To load the server
-module from the card instead of the firmware, build with `-D LAKESHARK_XASH_EMBED_SERVER=OFF`
-and copy `build-hlsdk-modules/hl.so` to `valve/dlls/lakeshark-hl-p4-v3.so`.
-
-## Controls
-
-One stick:
-
-- Stick: move. Hold Alt to look instead.
-- A jump, B use, X fire, Y reload, stick click crouch.
-- Start pauses. Hold Start for the system panel.
-
-Two sticks:
-
-- Left pod: move, D-pad, Start, LT. Right pod: look, A, B, X, Y, RT, RB.
-- A jump, B crouch, X reload, Y use.
-- RT fire, LT secondary fire, RB next weapon, right stick click last weapon, left stick click crouch.
-- D-pad up flashlight, down walk, left and right change weapon.
-
-Both layouts:
-
-- Drag one finger on the screen to look around.
-- In menus, A selects and B goes back.
-- Pause, then Controls, sets touch look, stick pods (flat or enclosure) and pod sides. A layout change is a 10 second trial: press A to keep it.
-- To reset the controls, hold both stick clicks for 3 seconds. With one stick, hold the stick click and Start.
-
-## Options
-
-Pass these with `-D` when you configure the app.
-
-| Option | Default | Effect |
+| Option | Default | |
 |---|---|---|
-| `LAKESHARK_XASH_RESOLUTION` | `200x120` | Render size: `200x120`, `320x192` or `400x240` |
-| `LAKESHARK_XASH_EMBED_SERVER` | `ON` | Embed `hl.so` in the firmware |
+| `LAKESHARK_XASH_RESOLUTION` | `200x120` | `320x192` and `400x240` trade speed for detail |
+| `LAKESHARK_XASH_PACK_BSP` | `OFF` | Streams map lumps, lower peak memory on big maps |
+| `LAKESHARK_XASH_RENDER_IRAM` | `OFF` | Hot raster loops in internal RAM |
+| `LAKESHARK_XASH_EMBED_SERVER` | `ON` | `OFF` loads the server from `valve/dlls/lakeshark-hl-p4-v3.so` |
 | `LAKESHARK_XASH_AUDIO` | `ON` | ES8311 playback |
-| `LAKESHARK_XASH_PACK_BSP` | `OFF` | Stream map lumps to lower peak memory use |
-| `LAKESHARK_XASH_DIAGNOSTICS` | `OFF` | UART frame capture and test commands for the tools in `tools/` |
-| `LAKESHARK_XASH_RENDER_IRAM` | `OFF` | Run selected raster routines from internal RAM |
+| `LAKESHARK_XASH_DIAGNOSTICS` | `OFF` | UART capture and test hooks for `tools/` |
 
-Keep a separate `SDKCONFIG` for each build folder. ESP-IDF only applies new defaults when it
-creates a configuration.
+`LAKESHARK_ENTITY_HISTORY` is part of the client ABI. Build the modules and the firmware with the same value.
 
-## Test tools
+`tools/` holds the bench scripts: launch and transition checks, a full campaign walk, a deathmatch check and a timed benchmark with CSV output.
 
-The scripts in `tools/` drive a diagnostics build over UART:
+## Limits
 
-- `verify_half_life.py`: launch, level transitions, frame capture and exit.
-- `benchmark_half_life.py`: timed scenes from the campaign, with CSV output.
-- `verify_half_life_campaign.py`: loads every map and records load time and frame rate.
-- `verify_half_life_deathmatch.py`: checks that the practice bot joins, moves and renders.
-- `verify_half_life_lighting.py`: compares the generated lighting routines on the host.
+- The late maps sit close to the 32 MB PSRAM ceiling. A long session can fail a load; restart to recover.
+- Level loads take around 10 seconds.
+- No network multiplayer.
 
-## Known limits
+---
 
-- Some late maps run close to the PSRAM limit. A map can fail to load after a long session; restart the app to recover.
-- Level loads take about 10 seconds.
-- No multiplayer over a network.
-- Built firmware contains code under the Half-Life SDK license. Do not distribute builds commercially.
-
-## Credits
-
-- [Xash3D FWGS](https://github.com/FWGS/xash3d-fwgs) and its MainUI menu by the FWGS team.
-- [hlsdk-portable](https://github.com/FWGS/hlsdk-portable) and FreeVGUI.
-- [minimp3](https://github.com/lieff/minimp3) by lieff.
-- Espressif's [ELF loader](https://components.espressif.com/components/espressif/elf_loader).
-- [e3d](https://github.com/giltal/ESP32_P4_3D_Engine) by giltal, used for the splash and diagnostics renderer.
-- The ST7701 register table from the Waveshare 4.3-inch BSP.
-- DejaVu Sans Mono for the on-screen fonts.
-
-Half-Life is a trademark of Valve Corporation. This project is not affiliated with or endorsed by Valve.
-
-## License
-
-The code in this repository is GPL-3.0, the same as Xash3D FWGS. See [LICENSE](LICENSE).
-
-Some parts use other licenses. See [THIRD_PARTY.md](THIRD_PARTY.md).
+<p align="center">
+  Built on <a href="https://github.com/FWGS/xash3d-fwgs">Xash3D FWGS</a>, <a href="https://github.com/FWGS/hlsdk-portable">hlsdk-portable</a>, <a href="https://github.com/lieff/minimp3">minimp3</a>, Espressif's ELF loader and <a href="https://github.com/giltal/ESP32_P4_3D_Engine">e3d</a>.<br>
+  GPL-3.0, with the HLSDK parts under the Half-Life 1 SDK License. See <a href="THIRD_PARTY.md">THIRD_PARTY.md</a>.<br>
+  Firmware built from this repo may only be shared free of charge.<br>
+  <sub>Half-Life is a trademark of Valve Corporation. Not affiliated with or endorsed by Valve.</sub>
+</p>
