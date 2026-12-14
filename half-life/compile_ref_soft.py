@@ -726,7 +726,7 @@ void GAME_EXPORT TriVertex3f( float x, float y, float z )
 	R_SubmitTriVertex( x, y, z, NULL );
 }
 
-enum { STUDIO_PROJECTION_SLOTS = 256 };
+enum { STUDIO_PROJECTION_SLOTS = 512 };
 static struct
 {
 	unsigned int epoch, index;
@@ -741,6 +741,16 @@ void R_BeginStudioProjection( void )
 		memset( studio_projection, 0, sizeof( studio_projection ) );
 		studio_projection_epoch = 1;
 	}
+}
+
+// Each worker owns its indices. Never wrap into another worker's slot.
+void R_PreprojectStudioVertex( const float *xyz, unsigned int index )
+{
+	if( index >= STUDIO_PROJECTION_SLOTS )
+		return;
+	R_SetupFinalVert( &studio_projection[index].vertex, xyz[0], xyz[1], xyz[2], 0, 0, 0 );
+	studio_projection[index].index = index;
+	studio_projection[index].epoch = studio_projection_epoch;
 }
 
 void R_EmitStudioVertex( const float *xyz, unsigned int index )
@@ -1108,6 +1118,7 @@ void R_EmitStudioVertexDeferred( const float *xyz, unsigned int index, const sho
 }
 
 static void ( *studio_resolve )( const short *cmd );
+static const finalvert_t *triv_pos[3];
 static const short *triv_cmd[3]; // command of a vertex whose l, s, t are not set yet
 
 void R_BeginStudioDeferredMesh( void ( *resolve )( const short *cmd ))
@@ -1122,6 +1133,11 @@ static void R_ResolveStudioVertex( int slot )
 	if( !cmd )
 		return;
 	triv_cmd[slot] = NULL;
+	if( triv_pos[slot] != &triv[slot] )
+	{
+		triv[slot] = *triv_pos[slot];
+		triv_pos[slot] = &triv[slot];
+	}
 	studio_resolve( cmd );
 	triv[slot].l = light << 8;
 	triv[slot].s = s << 16;
@@ -1130,7 +1146,7 @@ static void R_ResolveStudioVertex( int slot )
 
 static void R_RenderStudioTriangle( int a, int b, int c )
 {
-	const finalvert_t *fa = &triv[a], *fb = &triv[b], *fc = &triv[c];
+	const finalvert_t *fa = triv_pos[a], *fb = triv_pos[b], *fc = triv_pos[c];
 
 	if( fa->flags & fb->flags & fc->flags )
 		return; // R_RenderTriangle draws nothing
@@ -1154,49 +1170,25 @@ static void R_RenderStudioTriangle( int a, int b, int c )
 
 void R_EmitStudioVertexDeferred( const float *xyz, unsigned int index, const short *cmd )
 {
-	const unsigned int slot = index & ( STUDIO_PROJECTION_SLOTS - 1 );
-	if( studio_projection[slot].index != index ||
-		studio_projection[slot].epoch != studio_projection_epoch )
+	// Keep each projection live until the strip or fan releases it.
+	const int dst = mode == TRI_TRIANGLE_STRIP ? n : vertcount;
+	if( index < STUDIO_PROJECTION_SLOTS )
 	{
-		R_SetupFinalVert( &studio_projection[slot].vertex, xyz[0], xyz[1], xyz[2], 0, 0, 0 );
-		studio_projection[slot].index = index;
-		studio_projection[slot].epoch = studio_projection_epoch;
+		if( studio_projection[index].epoch != studio_projection_epoch ||
+			studio_projection[index].index != index )
+			R_PreprojectStudioVertex( xyz, index );
+		triv_pos[dst] = &studio_projection[index].vertex;
 	}
-	const finalvert_t *projected = &studio_projection[slot].vertex;
-
-	// Same slot order as R_SubmitTriVertex.
-	if( mode == TRI_TRIANGLES )
+	else
 	{
-		triv[vertcount] = *projected;
-		triv_cmd[vertcount] = cmd;
-		vertcount++;
-		if( vertcount == 3 )
-		{
-			R_RenderStudioTriangle( 0, 1, 2 );
-			vertcount = 0;
-		}
+		R_SetupFinalVert( &triv[dst], xyz[0], xyz[1], xyz[2], 0, 0, 0 );
+		triv_pos[dst] = &triv[dst];
 	}
-	if( mode == TRI_TRIANGLE_FAN )
-	{
-		triv[vertcount] = *projected;
-		triv_cmd[vertcount] = cmd;
-		vertcount++;
-		if( vertcount >= 3 )
-		{
-			R_RenderStudioTriangle( 0, 1, 2 );
-			triv[1] = triv[2];
-			triv_cmd[1] = triv_cmd[2];
-			vertcount = 2;
-		}
-	}
+	triv_cmd[dst] = cmd;
+	++vertcount;
 	if( mode == TRI_TRIANGLE_STRIP )
 	{
-		triv[n] = *projected;
-		triv_cmd[n] = cmd;
-		n++;
-		vertcount++;
-		if( n == 3 )
-			n = 0;
+		if( ++n == 3 ) n = 0;
 		if( vertcount >= 3 )
 		{
 			if( vertcount & 1 )
@@ -1204,6 +1196,22 @@ void R_EmitStudioVertexDeferred( const float *xyz, unsigned int index, const sho
 			else
 				R_RenderStudioTriangle( 2, 1, 0 );
 		}
+	}
+	else if( vertcount == 3 )
+	{
+		R_RenderStudioTriangle( 0, 1, 2 );
+		if( mode == TRI_TRIANGLE_FAN )
+		{
+			triv_pos[1] = triv_pos[2];
+			if( triv_pos[1] == &triv[2] )
+			{
+				triv[1] = triv[2];
+				triv_pos[1] = &triv[1];
+			}
+			triv_cmd[1] = triv_cmd[2];
+			vertcount = 2;
+		}
+		else vertcount = 0;
 	}
 }""",
     })
@@ -1315,6 +1323,27 @@ def parallel_studio_vertices(output):
     # models stay serial. Same functions, same inputs: identical results.
     studio = output / "r_studio.c"
     adapt(studio, studio, {
+        "static void R_StudioSetColorBegin( short *ptricmds, vec3_t *pstudionorms )\n{":
+            """// Lighting depends on the normal's original mesh flags, even
+// when texture sorting changes draw order. Save them in normal order.
+static int pending_light[MAXSTUDIOVERTS];
+static const byte *normal_bones;
+
+static void R_StudioSetColorBegin( short *ptricmds, vec3_t *pstudionorms )
+{
+	const int index = ptricmds[1];
+	if( pending_light[index] != -1 )
+	{
+		float value;
+		R_StudioLighting( &value, normal_bones[index], pending_light[index], pstudionorms[index] );
+		VectorScale( g_studio.lightcolor, value, g_studio.lightvalues[index] );
+		pending_light[index] = -1;
+	}""",
+        "\t// fill in sortedmesh info": """	// Clear the eager meshes too, including chrome and weighted models.
+		if( j == 0 ) normal_bones = pnormbone;
+		memset( pending_light + k, -1, pmesh[j].numnorms * sizeof( pending_light[0] ));
+
+		// fill in sortedmesh info""",
         "static void R_StudioDrawPoints( void )\n{\n": """// Port (video_esp32.c): fn over [0, count) on both cores, chunk items at a time.
 extern void xash_parallel_for( void (*fn)( void *, int, int ), void *context, int count, int chunk );
 
@@ -1326,13 +1355,20 @@ static struct
 	vec3_t *norms;
 	int    flags;
 	int    first;
+	qboolean preproject;
 } studio_par;
+
+extern void R_PreprojectStudioVertex( const float *xyz, unsigned int index );
 
 static void R_StudioTransformRange( void *context, int begin, int end )
 {
 	(void)context;
 	for( int i = begin; i < end; i++ )
+	{
 		Matrix3x4_VectorTransform( g_studio.bonestransform[studio_par.vertbone[i]], studio_par.verts[i], g_studio.verts[i] );
+		if( studio_par.preproject )
+			R_PreprojectStudioVertex( g_studio.verts[i], i );
+	}
 }
 
 static void R_StudioLightRange( void *context, int begin, int end )
@@ -1359,6 +1395,7 @@ static void R_StudioDrawPoints( void )
 		{
 			studio_par.vertbone = pvertbone;
 			studio_par.verts = pstudioverts;
+			studio_par.preproject = !vid.is2d && RI.currententity->curstate.renderfx != kRenderFxGlowShell;
 			xash_parallel_for( R_StudioTransformRange, NULL, m_pSubModel->numverts, 64 );
 		}
 		else for( i = 0; i < m_pSubModel->numverts; i++ )
@@ -1372,7 +1409,18 @@ static void R_StudioDrawPoints( void )
 		{
 			for( i = 0; i < pmesh[j].numnorms; i++, k++, pstudionorms++, pnormbone++ )
 			{
-				if( FBitSet( m_pStudioHeader->flags, STUDIO_HAS_BONEWEIGHTS ))""": """		else if( pmesh[j].numnorms > 64 && !FBitSet( g_nFaceFlags, STUDIO_NF_CHROME )
+				if( FBitSet( m_pStudioHeader->flags, STUDIO_HAS_BONEWEIGHTS ))""": """		else if( !vid.is2d && vid.rendermode == kRenderNormal &&
+			!FBitSet( g_nFaceFlags, STUDIO_NF_CHROME | STUDIO_NF_UV_COORDS ) &&
+			!FBitSet( m_pStudioHeader->flags, STUDIO_HAS_BONEWEIGHTS ))
+		{
+			// Light a normal on first use by a surviving triangle.
+			for( i = 0; i < pmesh[j].numnorms; ++i )
+				pending_light[k + i] = g_nFaceFlags;
+			k += pmesh[j].numnorms;
+			pstudionorms += pmesh[j].numnorms;
+			pnormbone += pmesh[j].numnorms;
+		}
+		else if( pmesh[j].numnorms > 64 && !FBitSet( g_nFaceFlags, STUDIO_NF_CHROME )
 			&& !FBitSet( m_pStudioHeader->flags, STUDIO_HAS_BONEWEIGHTS ))
 		{
 			// R_StudioLighting rebuilds its gamma table lazily: do it before the split.
@@ -1647,7 +1695,9 @@ def profile_renderer(output):
     depth = output / "r_glblit.c"
     adapt(depth, depth, {
         "d_pzbuffer = malloc( vid.width * vid.height * 2 + 64 );":
-            "d_pzbuffer = xash_profile_alloc_depth( vid.width * vid.height * 2 + 64 );",
+            "d_pzbuffer = xash_profile_alloc_buffer( vid.width * vid.height * 2 + 64, 1 );",
+        "vid.buffer = malloc( vid.width * vid.height * sizeof( pixel_t ));":
+            "vid.buffer = xash_profile_alloc_buffer( vid.width * vid.height * sizeof( pixel_t ), 0 );",
     })
     surface = output / "r_surf.c"
     adapt(surface, surface, {
@@ -1812,10 +1862,138 @@ def centred_dither(output):
     scan.write_text(text[:start] + body.replace(old, new) + text[end:], encoding="utf-8")
 
 
+
+def parallel_world_spans(output):
+    # Freeze opaque span gradients and drain the queue before cache writes.
+    scan = output / "r_scan.c"
+    text = scan.read_text(encoding="utf-8")
+    bodies = {}
+    for name in ("D_DrawSpans16", "D_DrawZSpans"):
+        start = text.index("void " + name + "( espan_t *pspan )")
+        begin = text.index("\n{", start) + 2
+        end = text.index("\n}", begin)
+        bodies[name] = text[begin:end]
+    fields = {
+        "float": "d_sdivzstepu d_tdivzstepu d_zistepu d_sdivzstepv d_tdivzstepv d_zistepv "
+                 "d_sdivzorigin d_tdivzorigin d_ziorigin",
+        "int": "sadjust tadjust bbextents bbextentt cachewidth",
+        "pixel_t *": "cacheblock",
+        "espan_t *": "pspan",
+    }
+    members = [(kind, field) for kind, names in fields.items() for field in names.split()]
+    decl = "".join(f"\t{kind} {field};\n" for kind, field in members)
+    init = ", ".join(field for _, field in members)
+    # Keep the original rounding and dither in both raster loops.
+    packet = "\ntypedef struct {\n" + decl + "} span_job_t;\n"
+    for name, body in bodies.items():
+        packet += f"\nstatic void {name}Job( const span_job_t *job )\n{{\n"
+        packet += "".join(f"\t{kind} {field} = job->{field};\n"
+                          for kind, field in members if field in body)
+        packet += body + "\n}\n"
+    packet += """
+extern void xash_parallel_for( void (*fn)( void *, int, int ), void *context, int count, int chunk );
+static span_job_t span_jobs[128];
+static int span_count;
+
+static void D_DrawSpanJobs( void *context, int begin, int end )
+{
+	for( int i = begin; i < end; ++i )
+	{
+		D_DrawSpans16Job( &span_jobs[i] );
+		D_DrawZSpansJob( &span_jobs[i] );
+	}
+}
+
+void D_FinishSolidSpans( void )
+{
+	if( span_count >= 8 )
+		xash_parallel_for( D_DrawSpanJobs, NULL, span_count, 2 );
+	else if( span_count )
+		D_DrawSpanJobs( NULL, 0, span_count );
+	span_count = 0;
+}
+
+void D_QueueSolidSpans( espan_t *pspan )
+{
+	span_jobs[span_count++] = (span_job_t){ """ + init + """ };
+	if( span_count == sizeof( span_jobs ) / sizeof( span_jobs[0] ))
+		D_FinishSolidSpans();
+}
+"""
+    scan.write_text(text + packet, encoding="utf-8")
+    edge = output / "r_edge.c"
+    adapt(edge, edge, {
+        "static void D_SolidSurf( surf_t *s )":
+            "extern void D_QueueSolidSpans( espan_t * );\nextern void D_FinishSolidSpans( void );\n\n"
+            "static void D_SolidSurf( surf_t *s )",
+        "\tD_DrawSpans16( s->spans );\n\n\tD_DrawZSpans( s->spans );":
+            "\tD_QueueSolidSpans( s->spans );",
+        "\t\t\t\tD_SolidSurf( s );\n\t\t}":
+            "\t\t\t\tD_SolidSurf( s );\n\t\t}\n\t\tD_FinishSolidSpans();",
+    })
+    surf = output / "r_surf.c"
+    adapt(surf, surf, {
+        "\tif( surface->dlightframe == tr.framecount )\n\t{\n\t\t// invalidate dlight cache":
+            "\textern void D_FinishSolidSpans( void );\n\tD_FinishSolidSpans();\n\n"
+            "\tif( surface->dlightframe == tr.framecount )\n\t{\n\t\t// invalidate dlight cache",
+    })
+
+
+def fast_screen_fade(source, output):
+    # Alpha 1..3 keeps the screen's low six bits, 4..6 keeps the source's.
+    anchor = "\tR_DrawStretchPicImplementation( x + vid.offset2d[0]"
+    adapt(source / "r_draw.c", output / "r_draw.c", {
+        anchor: """	if( texnum == tr.whiteTexture && !pic->alpha_pixels && pic->pixels[0] &&
+		vid.rendermode == kRenderTransTexture && x + vid.offset2d[0] == 0 &&
+		y + vid.offset2d[1] == 0 && w == vid.width && h == vid.height &&
+		s1 == 0 && t1 == 0 && s2 == 1 && t2 == 1 && width > 0 && height > 0 )
+	{
+		const int alpha = vid.alpha;
+		if( !alpha ) return;
+		pixel_t src = pic->pixels[0][0];
+		// Confirm the texture is still uniform if a mod replaced it.
+		for( int i = 1; i < width * height; ++i )
+			if( pic->pixels[0][i] != src ) goto generic;
+		if( vid.color != COLOR_WHITE )
+			src = vid.modmap[( src & 0xff00 ) | ( vid.color >> 8 )] << 8 |
+				( src & vid.color & 0xff ) | (( src & 0xff ) >> 3 );
+		if( alpha == 7 )
+		{
+			for( int v = 0; v < vid.height; ++v )
+				for( int u = 0; u < vid.width; ++u )
+					vid.buffer[v * vid.rowbytes + u] = src;
+			return;
+		}
+
+		static pixel_t lut[1024];
+		const unsigned shift = alpha > 3 ? 8 : 6;
+		const unsigned mask = alpha > 3 ? 0 : 63;
+		for( unsigned i = 0; i < ( 65536U >> shift ); ++i )
+		{
+			const pixel_t screen = i << shift;
+			lut[i] = BLEND_ALPHA( alpha, src, screen );
+		}
+		for( int v = 0; v < vid.height; ++v )
+		{
+			pixel_t *dst = vid.buffer + v * vid.rowbytes;
+			for( int u = 0; u < vid.width; ++u )
+			{
+				const pixel_t screen = dst[u];
+				dst[u] = lut[screen >> shift] | ( screen & mask );
+			}
+		}
+		return;
+	}
+generic:
+""" + anchor,
+    })
+
+
 def move_hot_code_to_iram(source, output):
     signatures = {
         "r_scan.c": (
-            "void D_DrawSpans16( espan_t *pspan )",
+            "static void D_DrawSpans16Job( const span_job_t *job )",
+            "static void D_DrawZSpansJob( const span_job_t *job )",
             "void D_DrawZSpans( espan_t *pspan )",
         ),
         "r_polyse.c": ("void R_PolysetFillSpans8( spanpackage_t *pspanpackage )",),
@@ -1899,6 +2077,8 @@ def main():
         fast_skybox(output)
         wide_span_steps(root / "ref/soft", output)
         centred_dither(output)
+        parallel_world_spans(output)
+        fast_screen_fade(root / "ref/soft", output)
         float_sincos(root, output)
         grow_surface_cache(output)
         cache_entity_lighting(root / "ref/common", output)
@@ -1920,7 +2100,7 @@ def main():
                 if source.name in {
                     "r_main.c", "r_glblit.c", "r_image.c", "r_edge.c", "r_polyse.c",
                     "r_bsp.c", "r_context.c", "r_triapi.c", "r_studio.c", "r_surf.c", "r_rast.c",
-                    "r_scan.c",
+                    "r_scan.c", "r_draw.c",
                 }:
                     source = output / source.name
             elif args.compact and source.name == "ref_image.c":

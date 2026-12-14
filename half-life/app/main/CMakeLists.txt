@@ -1097,11 +1097,16 @@ if("$ENV{LAKESHARK_XASH_NATIVE_BENCH}" STREQUAL "ON")
     set(native_benchmark native_bench.c)
     set(native_requires bsp30)
 endif()
+if("$ENV{LAKESHARK_XASH_DB_HEADLESS}" STREQUAL "ON")
+    set(display_source "${game}/common/display_headless.c")
+else()
+    set(display_source "${game}/common/display.c")
+endif()
 idf_component_register(SRCS "host_main.c" "platform_esp32.c" "path_esp32.c" "input_esp32.c" ${host_sources} ${filesystem_sources}
     "${overlay}/library_suffix.c" "${overlay}/img_png.c" "${overlay}/sys_con.c" "${overlay}/sv_init.c" "${overlay}/sv_main.c"
     "${overlay}/net_chan.c" "${overlay}/snd_utils.c" "${overlay}/sv_save.c" "${overlay}/host.c" "${overlay}/system.c"
     "video_esp32.c" "voice_stub.c" "splash_esp32.c" "deathmatch_esp32.c"
-    "${game}/common/display.c" "${game}/common/settings.c" "${game}/common/pad.c" "${game}/common/rom_guard.c" "${game}/common/ui_draw.c"
+    ${display_source} "${game}/common/settings.c" "${game}/common/pad.c" "${game}/common/rom_guard.c" "${game}/common/ui_draw.c"
     "${game}/components/ui_font/ls_font_mono_11.c" "${game}/components/ui_font/ls_font_mono_13.c"
     "${game}/components/ui_font/ls_theme.c"
     ${client_sources} ${audio_source} ${native_benchmark}
@@ -1143,6 +1148,9 @@ target_compile_options(${COMPONENT_LIB} PRIVATE
     "$<$<COMPILE_LANGUAGE:C,CXX>:-include;unistd.h>"
     -Wno-error=char-subscripts -Wno-error=pointer-sign -Wno-error=switch -Wno-error=address
     -Wno-error=format -Wno-error=unknown-pragmas -Wno-error=array-bounds -Wno-error=enum-compare -Wno-unused-function)
+if(LAKESHARK_XASH_DB_HEADLESS)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE LAKESHARK_XASH_DB_HEADLESS=1)
+endif()
 set_source_files_properties("${game}/common/display.c" PROPERTIES
     COMPILE_DEFINITIONS "LAKESHARK_PRESENT_CORE=1")
 if("$ENV{LAKESHARK_XASH_AUDIO}" STREQUAL "ON")

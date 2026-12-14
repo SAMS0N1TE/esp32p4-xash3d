@@ -74,6 +74,9 @@ static char transition_request[96];
 
 void xash_input_init(void)
 {
+#ifdef LAKESHARK_XASH_DB_HEADLESS
+    settings_defaults(&settings);
+#else
     settings_load(&settings);
     nvs_handle_t store;
     if (nvs_open("lsgame", NVS_READONLY, &store) == ESP_OK) {
@@ -104,8 +107,11 @@ void xash_input_init(void)
         ESP_LOGW("xash_input", "TK21 sampler unavailable; polling on the game thread");
     touch_ready = waveshare_p4_touch_init() == ESP_OK;
     if (!touch_ready) ESP_LOGW("xash_input", "Touch camera unavailable");
+#endif
 #ifdef LAKESHARK_XASH_DIAGNOSTICS
     ESP_ERROR_CHECK(uart_driver_install(UART_NUM_0, 256, 0, 0, NULL, 0));
+    // Discard any boot-time UART bytes before advertising diagnostic readiness.
+    ESP_ERROR_CHECK(uart_flush_input(UART_NUM_0));
 #endif
 }
 

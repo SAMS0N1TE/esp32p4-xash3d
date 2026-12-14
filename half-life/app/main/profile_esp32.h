@@ -30,7 +30,7 @@ extern unsigned xash_pm_skipped, xash_pm_brush, xash_pm_hitbox;
 int64_t xash_profile_now(void);
 void xash_profile_sample(enum xash_phase phase, int64_t elapsed);
 void xash_profile_memory(unsigned char mode);
-void *xash_profile_alloc_depth(size_t size);
+void *xash_profile_alloc_buffer(size_t size, int depth);
 int xash_profile_surface_cache_size(int size);
 void xash_profile_request_surface_cache(unsigned char size_mib);
 int xash_profile_surface_cache_changed(void);

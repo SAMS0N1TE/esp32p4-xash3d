@@ -8,9 +8,6 @@ from time import monotonic, sleep
 
 from serial import Serial
 
-from verify_elf_probe import flash
-from verify_menu import Board
-
 
 LIBRARY = (r"game_menu: page=library row=(?P<library_row>\d+)"
            r"(?:.* half_life_row=(?P<half_life_row>-?\d+))?")
@@ -30,7 +27,19 @@ FAULT = compile(
 MAP_KEYS = {"c1a0": "m", "c2a5f": "4", "c4a1f": "5", "c5a1": "6"}
 
 
-class InstalledBoard(Board):
+class InstalledBoard:
+    def __init__(self, port, log):
+        self.port, self.log = port, log
+
+    def command(self, keys):
+        self.port.write(keys.encode("ascii"))
+
+    def reset(self):
+        self.port.dtr = False
+        self.port.rts = True
+        sleep(.12)
+        self.port.rts = False
+
     def _keep_fault_dump(self, seconds=4.0):
         """Log the panic registers and backtrace that follow the fault line."""
         end = monotonic() + seconds
@@ -238,6 +247,10 @@ def verify_installed(args):
 
 
 def verify_legacy(args, cli):
+    # Only the legacy two-image test depends on the external LakeShark tools.
+    from verify_elf_probe import flash
+    from verify_menu import Board
+
     if args.half_life.resolve() == args.library.resolve():
         cli.error("Supply separate Half-Life and LakeShark firmware images")
     for image in (args.half_life, args.library):

@@ -17,14 +17,16 @@ from verify_half_life import (
 
 ACTIVE_MAP = r"xash_bench: active map=(?P<map>\w+) us=(?P<uptime>\d+) width=(?P<width>\d+) height=(?P<height>\d+)"
 PHASES = ('server', 'view', 'world', 'entities', 'mix', 'blit', 'display')
+SERVER_PHASES = ('sim', 'read', 'send')
 SAMPLE = (r"xash_bench: sample map=(?P<map>\w+) frames=(?P<frames>\d+) "
           r"psram=(?P<psram>\d+) dma_min=(?P<dma_min>\d+)" +
-          ''.join(rf" {phase}_us=(?P<{phase}_us>\d+)" for phase in PHASES))
+          ''.join(rf" {phase}_us=(?P<{phase}_us>\d+)" for phase in PHASES) +
+          '(?:' + ''.join(rf" {phase}_us=(?P<{phase}_us>\d+)" for phase in SERVER_PHASES) + ')?')
 FRAME_CHUNK = r"^xash_bench frames (?P<start>\d+) (?P<times>\d+(?: \d+)*)$"
 COMBAT = r"xash_bench: combat map=c1a3 weapon=(?P<weapon>\d+) clip=(?P<clip>-?\d+) health=(?P<health>-?\d+)"
 SUMMARY_FIELDS = ('run', 'scene', 'map', 'width', 'height', 'frames', 'elapsed_ms', 'fps',
                   'p50_ms', 'p95_ms', 'p99_ms', 'max_ms', 'one_percent_low_fps', 'psram',
-                  'dma_min', *(phase + '_us' for phase in PHASES))
+                  'dma_min', *(phase + '_us' for phase in PHASES + SERVER_PHASES))
 
 
 def active_map(board, name, timeout=90):
@@ -121,6 +123,32 @@ def prepare_combat(board):
     raise RuntimeError('The pistol never became active in the combat fixture')
 
 
+def run_headless(board, output, database, events, number, count, screenshots, memory, lab=False):
+    # Wait for the headless firmware before sending UART commands.
+    board.port.reset_input_buffer()
+    board.reset()
+    startup = board.expect(r'lakeshark_half_life: (DB benchmark ready|Missing valve directory|Mounting microSD)',
+                           timeout=25, poll_status=False, allow_restart=True)
+    if startup[1] != 'DB benchmark ready':
+        raise RuntimeError('Check the microSD mount and valve directory in serial.log')
+    started = monotonic()
+    board.port.write({'default': b'D', 'color': b'I', 'depth': b'Z'}[memory])
+    if memory != 'default':
+        allocation = board.expect(rf'xash_perf: {memory}=(internal|external) .*requested=(internal|default)',
+                                  timeout=60, poll_status=False, require_game=True)
+        if allocation.groups() != ('internal', 'internal'):
+            raise RuntimeError(f'Internal {memory} buffer unavailable, see serial.log')
+    view = record_load(board, 'c0a0', events, number, 'boot-' + memory, started)
+    measure(board, database, number, 'tram-' + memory, view, count)
+    if screenshots:
+        capture(board, output / f'{number:02}-tram-{memory}.rgb565')
+    if lab:
+        view = change_map(board, 'c1a0b', b'Mc1a0b\n', events, number, 'load-lab')
+        measure(board, database, number, 'lab-' + memory, view, count)
+        if screenshots:
+            capture(board, output / f'{number:02}-lab-{memory}.rgb565')
+
+
 def run_opening(board, output, database, events, number, count, screenshots):
     started, view = launch(board)
     events.writerow((number, 'library-launch', 'c0a0', round((monotonic() - started) * 1000), view['uptime']))
@@ -213,12 +241,19 @@ def main():
     args.add_argument('output', type=Path)
     args.add_argument('--frames', type=bounded_frames, default=120)
     args.add_argument('--repeats', type=int, default=1)
-    args.add_argument('--section', choices=('all', 'opening', 'late', 'finale', 'landmarks'), default='all')
+    args.add_argument('--section', choices=('all', 'opening', 'late', 'finale', 'landmarks', 'headless'), default='all')
+    args.add_argument('--lab', action='store_true', help='Also sample c1a0b after the headless tram run')
+    args.add_argument('--memory', choices=('default', 'color', 'depth'), default='default',
+                      help='Headless only. Request internal RAM for one render buffer.')
     args.add_argument('--capture', action='store_true')
     args.add_argument('--restore-lab', action='store_true', help='Reload the normal lab checkpoint afterward')
     options = args.parse_args()
     if options.repeats < 1:
         args.error('--repeats must be positive')
+    if options.section == 'headless' and options.restore_lab:
+        args.error('--restore-lab needs the library')
+    if options.section != 'headless' and (options.memory != 'default' or options.lab):
+        args.error('--memory and --lab need --section headless')
     output = options.output
     output.mkdir(parents=True, exist_ok=True)
 
@@ -234,6 +269,11 @@ def main():
         summary.writeheader()
         raw.writerow(('run', 'scene', 'map', 'frame', 'frame_us'))
         events.writerow(('run', 'event', 'map', 'host_ms', 'device_uptime_us'))
+        if options.section == 'headless':
+            for number in range(1, options.repeats + 1):
+                run_headless(board, output, (summary, raw), events, number, options.frames,
+                             options.capture, options.memory, options.lab)
+            return
         recover_library(board, 20)
         try:
             for number in range(1, options.repeats + 1):

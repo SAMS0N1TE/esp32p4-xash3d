@@ -53,7 +53,7 @@ ESP-IDF 5.5.4. The engine, game code and MP3 decoder come from upstream at pinne
 ```powershell
 git clone https://github.com/FWGS/xash3d-fwgs ../xash3d
 git -C ../xash3d checkout 11ed246c885d710ca1682370c66ee6594ac2d25a
-git -C ../xash3d submodule update --init 3rdparty/library_suffix 3rdparty/mainui
+git -C ../xash3d submodule update --init --recursive 3rdparty/library_suffix 3rdparty/mainui
 
 git clone https://github.com/FWGS/hlsdk-portable ../hlsdk-portable
 git -C ../hlsdk-portable checkout 89e83b92d561f5ceb11594c2f15e2e1519bc6c36
@@ -82,6 +82,30 @@ idf.py -C half-life/app -B "$r/build-app" -p PORT flash
 ```
 
 It lands in the factory slot and boots straight into the menu. Saves go to `lakeshark-half-life/valve` on the card.
+
+## WiFi6-DB headless benchmark
+
+Waveshare ESP32-P4-WIFI6-DB, P4 rev 3.1 or later in the 3.x series. Runs at 400 MHz with no display, input devices or audio. Code and constants use about 4 MiB of PSRAM.
+
+**Flashing this standalone image replaces the installed firmware.** Build in a separate directory with the game modules above.
+
+```powershell
+$r = (Get-Location).Path
+idf.py -C half-life/app -B "$r/build-db" "-DSDKCONFIG=$r/build-db/sdkconfig" "-DLAKESHARK_XASH=$r/../xash3d" "-DLAKESHARK_HL_MODULES=$r/build-hlsdk-modules" -DLAKESHARK_ENTITY_HISTORY=32 -DLAKESHARK_XASH_PACK_BSP=ON -DLAKESHARK_XASH_DB_HEADLESS=ON build
+```
+
+- PSRAM defaults to 200 MHz. For 250 MHz on rev 3.2, add `-DLAKESHARK_XASH_DB_PSRAM_250M=ON` on a fresh build with a new sdkconfig.
+- The opening tram at 200x120 ran at 38.3 FPS at 200 MHz PSRAM and 39.7 FPS at 250 MHz (rev 3.2, median of three 120-frame runs).
+- Test saves use `lakeshark-half-life-db-bench` on the card.
+
+With the benchmark installed, use pyserial and replace `PORT` with the serial port.
+
+```powershell
+python tools/benchmark_half_life.py PORT build-db/results --section headless --frames 120 --repeats 3 --lab
+python tools/verify_half_life_frames.py PORT build-db/frames
+```
+
+Use `--memory color` or `--memory depth` to test one buffer in internal RAM. For RGB565 comparisons, run the frame check again with a new output directory and `--reference build-db/frames/SHA256SUMS`.
 
 ## Play
 

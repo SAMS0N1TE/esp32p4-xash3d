@@ -75,7 +75,7 @@ static void benchmark_frame(int64_t now)
     if (benchmark.count != benchmark.target) return;
 
     benchmark.target = 0;
-    ESP_LOGI("xash_bench", "sample map=%s frames=%u psram=%zu dma_min=%zu server_us=%u view_us=%u world_us=%u entities_us=%u mix_us=%u blit_us=%u display_us=%u",
+    ESP_LOGI("xash_bench", "sample map=%s frames=%u psram=%zu dma_min=%zu server_us=%u view_us=%u world_us=%u entities_us=%u mix_us=%u blit_us=%u display_us=%u sim_us=%u read_us=%u send_us=%u",
              last_active_map, benchmark.count, benchmark.min_psram,
              heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT),
              (unsigned)(benchmark.phase_us[PROFILE_SERVER] / benchmark.count),
@@ -84,7 +84,10 @@ static void benchmark_frame(int64_t now)
              (unsigned)(benchmark.phase_us[PROFILE_ENTITIES] / benchmark.count),
              (unsigned)(benchmark.phase_us[PROFILE_MIX] / benchmark.count),
              (unsigned)(benchmark.phase_us[PROFILE_BLIT] / benchmark.count),
-             (unsigned)(benchmark.phase_us[PROFILE_DISPLAY] / benchmark.count));
+             (unsigned)(benchmark.phase_us[PROFILE_DISPLAY] / benchmark.count),
+             (unsigned)(benchmark.phase_us[PROFILE_SERVER_SIMULATION] / benchmark.count),
+             (unsigned)(benchmark.phase_us[PROFILE_SERVER_READ] / benchmark.count),
+             (unsigned)(benchmark.phase_us[PROFILE_SERVER_SEND] / benchmark.count));
     char line[256];
     for (unsigned i = 0; i < benchmark.count;) {
         unsigned end = i + 20 < benchmark.count ? i + 20 : benchmark.count;
@@ -109,10 +112,11 @@ void xash_profile_memory(unsigned char mode)
     memory_profile = mode;
 }
 
-void *xash_profile_alloc_depth(size_t size)
+void *xash_profile_alloc_buffer(size_t size, int depth)
 {
     void *buffer = NULL;
-    if (memory_profile == 'Z') {
+    const bool internal = memory_profile == (depth ? 'Z' : 'I');
+    if (internal) {
         const uint32_t dma = MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT;
         if (heap_caps_get_free_size(dma) >= size + 64 * 1024) {
             buffer = heap_caps_malloc(size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
@@ -120,9 +124,9 @@ void *xash_profile_alloc_depth(size_t size)
     }
     if (!buffer) buffer = malloc(size);
     if (buffer) {
-        ESP_LOGI("xash_perf", "depth=%s bytes=%zu requested=%s",
+        ESP_LOGI("xash_perf", "%s=%s bytes=%zu requested=%s", depth ? "depth" : "color",
                  esp_ptr_internal(buffer) ? "internal" : "external", size,
-                 memory_profile == 'Z' ? "internal" : "default");
+                 internal ? "internal" : "default");
     }
     return buffer;
 }
@@ -264,7 +268,7 @@ void xash_parallel_for(xash_range_fn fn, void *context, int count, int chunk)
     xSemaphoreTake(par_done, portMAX_DELAY);
 }
 
-// R_ConvertScreen: rows of the 8-bit-indexed frame to RGB565, 8 rows a chunk.
+// Convert 16-bit software pixels to RGB565 in chunks of eight rows.
 static struct {
     uint16_t *dst;
     const uint16_t *src, *major, *minor;
@@ -278,7 +282,14 @@ static void convert_rows(void *context, int begin, int end)
     const uint16_t *src = convert_job.src + begin * convert_job.src_stride;
     const uint16_t *major = convert_job.major, *minor = convert_job.minor;
     for (int y = begin; y < end; ++y, dst += convert_job.dst_stride, src += convert_job.src_stride) {
-        for (int x = 0; x < convert_job.width; ++x) dst[x] = major[src[x] >> 8] | minor[src[x] & 255];
+        // Fetch both indices before the dependent palette lookups on the P4.
+        int x = 0;
+        for (; x + 1 < convert_job.width; x += 2) {
+            const uint16_t a = src[x], b = src[x + 1];
+            dst[x] = major[a >> 8] | minor[a & 255];
+            dst[x + 1] = major[b >> 8] | minor[b & 255];
+        }
+        if (x < convert_job.width) dst[x] = major[src[x] >> 8] | minor[src[x] & 255];
     }
 }
 
@@ -309,7 +320,8 @@ unsigned xash_studio_tested, xash_studio_hidden;
 int xash_surface_cache_can_grow(int current, int target)
 {
 #ifdef LAKESHARK_XASH_DIAGNOSTICS
-    if (surface_cache_manual || memory_profile) return false;
+    // Keep the same surface-cache policy in all buffer placement trials.
+    if (surface_cache_manual || memory_profile == 'C') return false;
 #endif
     const uint32_t psram = MALLOC_CAP_SPIRAM;
     return heap_caps_get_free_size(psram) >= (size_t)(target - current) + 4 * 1024 * 1024 &&
@@ -415,7 +427,7 @@ void SW_UnlockBuffer(void)
     }
     if (first_active) {
         active_frame_logged = true;
-        ESP_LOGI("xash_video", "Presented first active client frame; backlight enabled");
+        ESP_LOGI("xash_video", "Presented first active client frame");
     }
     if (first_menu) {
         menu_frame_logged = true;

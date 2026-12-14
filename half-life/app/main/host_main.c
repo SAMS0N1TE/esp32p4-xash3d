@@ -25,7 +25,11 @@
 
 #define STRING_VALUE(value) #value
 #define STRING(value) STRING_VALUE(value)
+#ifdef LAKESHARK_XASH_DB_HEADLESS
+#define XASH_TEST_SAVE_ROOT XASH_ASSET_ROOT "/lakeshark-half-life-db-bench"
+#else
 #define XASH_TEST_SAVE_ROOT XASH_ASSET_ROOT "/lakeshark-half-life-checks"
+#endif
 
 const char *xash_save_root = XASH_SAVE_ROOT;
 static bool retail_menu;
@@ -121,6 +125,18 @@ static void run_game(void)
         ESP_LOGE(tag, "Mounting microSD: %s", esp_err_to_name(mount));
         return;
     }
+#ifdef LAKESHARK_XASH_DB_HEADLESS
+    struct stat asset;
+    const char *map_path = XASH_ASSET_ROOT "/valve/maps/c0a0.bsp";
+    const char *wad_path = XASH_ASSET_ROOT "/valve/halflife.wad";
+    const long map_bytes = stat(map_path, &asset) == 0 ? (long)asset.st_size : -1;
+    const long wad_bytes = stat(wad_path, &asset) == 0 ? (long)asset.st_size : -1;
+    ESP_LOGI(tag, "SD assets c0a0.bsp=%ld halflife.wad=%ld", map_bytes, wad_bytes);
+    if (stat(XASH_ASSET_ROOT "/valve", &asset) != 0 || !S_ISDIR(asset.st_mode)) {
+        ESP_LOGE(tag, "Missing valve directory at the card root");
+        return;
+    }
+#endif
     // Sounds open on first play; in folders like sound/vox each open rescanned
     // the directory from the card (30-90 ms). 128 sectors = 64 KB of PSRAM, held
     // like the path cache: only with 1 MB to spare, released before saves and
@@ -164,8 +180,15 @@ static void run_game(void)
     start_game = false;
 #endif
 #ifdef LAKESHARK_XASH_DIAGNOSTICS
-    bool stage_save = false;
+#ifdef LAKESHARK_XASH_DB_HEADLESS
+    start_game = true;
+    silent = true;
+    xash_save_root = XASH_TEST_SAVE_ROOT;
+    ESP_LOGI(tag, "DB benchmark ready (D default, I internal color, Z internal depth)");
+#else
     ESP_LOGI(tag, "Audio test ready (G campaign, T test title, D/M<map> test saves, J<map> deathmatch, N/U audio, Z/C memory, E native benchmark)");
+#endif
+    bool stage_save = false;
     uint8_t command;
     int got = uart_read_bytes(UART_NUM_0, &command, sizeof(command), pdMS_TO_TICKS(500));
     // Test scripts send Q first so the session is silent before any sound plays.
@@ -178,7 +201,7 @@ static void run_game(void)
             lakeshark_native_benchmark();
             return;
         }
-        if (strchr("GNDUMJZC", command) && command) start_game = true;
+        if (strchr("GNDUMJZCI", command) && command) start_game = true;
         if (command == 'N') {
             silent = true;
             ESP_LOGI(tag, "Audio test started with mixer and I2S disabled");
@@ -189,7 +212,7 @@ static void run_game(void)
         } else if (command == 'T') {
             xash_save_root = XASH_TEST_SAVE_ROOT;
             stage_save = true;
-        } else if (command == 'Z' || command == 'C') {
+        } else if (command == 'Z' || command == 'C' || command == 'I') {
             xash_profile_memory(command);
         } else if (command == 'M' || command == 'J') {
             char request[sizeof(start_map)];
@@ -257,7 +280,9 @@ static void run_game(void)
 
 void app_main(void)
 {
+#if CONFIG_ESP32P4_SELECTS_REV_LESS_V3
     lakeshark_rom_guard_init();
+#endif
     const esp_partition_t *running = esp_ota_get_running_partition();
     const bool launched_from_library = running->subtype == ESP_PARTITION_SUBTYPE_APP_OTA_0;
     const esp_reset_reason_t reason = esp_reset_reason();
