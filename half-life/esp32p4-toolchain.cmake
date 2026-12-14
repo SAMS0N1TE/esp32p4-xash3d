@@ -1,0 +1,17 @@
+set(CMAKE_SYSTEM_NAME Generic)
+set(CMAKE_SYSTEM_PROCESSOR riscv32)
+set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+set(LAKESHARK_ENTITY_HISTORY "64" CACHE STRING "Client entity position history length")
+set_property(CACHE LAKESHARK_ENTITY_HISTORY PROPERTY STRINGS 32 64)
+if(NOT LAKESHARK_ENTITY_HISTORY MATCHES "^(32|64)$")
+    message(FATAL_ERROR "LAKESHARK_ENTITY_HISTORY must be 32 or 64")
+endif()
+list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES LAKESHARK_ENTITY_HISTORY)
+add_compile_definitions(LAKESHARK_ENTITY_HISTORY=${LAKESHARK_ENTITY_HISTORY})
+find_program(CMAKE_C_COMPILER NAMES riscv32-esp-elf-gcc REQUIRED)
+find_program(CMAKE_CXX_COMPILER NAMES riscv32-esp-elf-g++ REQUIRED)
+# Keep integer compression and normal-width floating-point loads and stores.
+set(p4_flags "-march=rv32imaf_zca_zicsr_zifencei -mabi=ilp32f -msmall-data-limit=0 -DLAKESHARK_ESP32=1")
+set(CMAKE_C_FLAGS_INIT "${p4_flags}")
+# FreeVGUI replaces operator new with a malloc-backed implementation that can return NULL.
+set(CMAKE_CXX_FLAGS_INIT "${p4_flags} -fcheck-new")

@@ -1,0 +1,4 @@
+[mapping:xash_mainui_memory]
+archive: libmainui.a
+entries:
+    * (xash_bss)

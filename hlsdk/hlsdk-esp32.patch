@@ -1,0 +1,267 @@
+diff --git a/cl_dll/vgui_SchemeManager.cpp b/cl_dll/vgui_SchemeManager.cpp
+index 899878d5..b95c3c97 100644
+--- a/cl_dll/vgui_SchemeManager.cpp
++++ b/cl_dll/vgui_SchemeManager.cpp
+@@ -422,6 +422,11 @@ buildDefaultFont:
+ 				false, 
+ 				false);
+ 			
++#if defined LAKESHARK_ESP32
++			// FreeVGUI decodes and copies the font sheet in the constructor.
++			if( pFontData )
++				gEngfuncs.COM_FreeFile( pFontData );
++#endif
+ 			m_pSchemeList[i].ownFontPointer = true;
+ 		}
+ 
+diff --git a/cmake/LibraryNaming.cmake b/cmake/LibraryNaming.cmake
+index b57467df..6ec6ff30 100644
+--- a/cmake/LibraryNaming.cmake
++++ b/cmake/LibraryNaming.cmake
+@@ -41,6 +41,7 @@ endmacro()
+ 
+ set(CMAKE_REQUIRED_INCLUDES "${PROJECT_SOURCE_DIR}/public/")
+ check_build_target(XASH_64BIT)
++check_group_build_target(XASH_ESP32 XASH_PLATFORM)
+ check_group_build_target(XASH_WIN32 XASH_PLATFORM)
+ check_group_build_target(XASH_ANDROID XASH_PLATFORM)
+ check_group_build_target(XASH_LINUX XASH_PLATFORM)
+@@ -92,7 +93,9 @@ endif()
+ unset(CMAKE_REQUIRED_INCLUDES)
+ 
+ # engine/common/build.c
+-if(XASH_ANDROID)
++if(XASH_ESP32)
++	set(BUILDOS "esp32")
++elseif(XASH_ANDROID)
+ 	set(BUILDOS "android")
+ elseif(XASH_IOS)
+ 	set(BUILDOS "ios")
+diff --git a/common/cl_entity.h b/common/cl_entity.h
+index d5323aa1..0bd96ae3 100644
+--- a/common/cl_entity.h
++++ b/common/cl_entity.h
+@@ -57,7 +57,11 @@ typedef struct
+ 
+ typedef struct cl_entity_s cl_entity_t;
+ 
++#if defined( LAKESHARK_ESP32 ) && defined( LAKESHARK_ENTITY_HISTORY )
++#define HISTORY_MAX LAKESHARK_ENTITY_HISTORY
++#else
+ #define HISTORY_MAX		64		// Must be power of 2
++#endif
+ #define HISTORY_MASK	( HISTORY_MAX - 1 )
+ 
+ #include "entity_state.h"
+@@ -73,7 +77,11 @@ struct cl_entity_s
+ 	entity_state_t	curstate;   	// The state information from the last message received from server
+ 
+ 	int		current_position;	// Last received history update index
++#if defined( LAKESHARK_ESP32 ) && LAKESHARK_ENTITY_HISTORY == 32
++	position_history_t	*ph;		// Allocated by the engine on first update
++#else
+ 	position_history_t	ph[HISTORY_MAX];	// History of position and angle updates for this player
++#endif
+ 
+ 	mouth_t		mouth;		// For synchronizing mouth movements.
+ 
+diff --git a/dlls/cbase.cpp b/dlls/cbase.cpp
+index d1e7aadd..628e1464 100644
+--- a/dlls/cbase.cpp
++++ b/dlls/cbase.cpp
+@@ -220,7 +220,9 @@ void DispatchTouch( edict_t *pentTouched, edict_t *pentOther )
+ 	CBaseEntity *pEntity = (CBaseEntity *)GET_PRIVATE( pentTouched );
+ 	CBaseEntity *pOther = (CBaseEntity *)GET_PRIVATE( pentOther );
+ 
+-	if( pEntity && pOther && ! ( ( pEntity->pev->flags | pOther->pev->flags ) & FL_KILLME ) )
++	// A contact requires both private objects to still own their edicts.
++	if( pEntity && pOther && pEntity->pev == &pentTouched->v && pOther->pev == &pentOther->v &&
++		! ( ( pentTouched->v.flags | pentOther->v.flags ) & FL_KILLME ) )
+ 		pEntity->Touch( pOther );
+ }
+ 
+diff --git a/dlls/subs.cpp b/dlls/subs.cpp
+index 0d54100b..3379ef91 100644
+--- a/dlls/subs.cpp
++++ b/dlls/subs.cpp
+@@ -196,7 +196,7 @@ void FireTargets( const char *targetName, CBaseEntity *pActivator, CBaseEntity *
+ 			break;
+ 
+ 		CBaseEntity *pTarget = CBaseEntity::Instance( pentTarget );
+-		if( pTarget && !( pTarget->pev->flags & FL_KILLME ) )	// Don't use dying ents
++		if( pTarget && pTarget->pev == &pentTarget->v && !( pentTarget->v.flags & FL_KILLME ) )	// Don't use dying ents
+ 		{
+ 			ALERT( at_aiconsole, "Found: %s, firing (%s)\n", STRING( pTarget->pev->classname ), targetName );
+ 			pTarget->Use( pActivator, pCaller, useType, value );
+diff --git a/dlls/util.cpp b/dlls/util.cpp
+index 27c7ffe8..3d416d28 100644
+--- a/dlls/util.cpp
++++ b/dlls/util.cpp
+@@ -408,10 +408,13 @@ int UTIL_EntitiesInBox( CBaseEntity **pList, int listMax, const Vector &mins, co
+ 
+ 	for( int i = 1; i < gpGlobals->maxEntities; i++, pEdict++ )
+ 	{
+-		if( pEdict->free )	// Not in use
++		// Flags first: edicts sit in PSRAM and most fail the mask, so this skips
++		// the cache line holding 'free'. Freed edicts have flags cleared, and
++		// 'free' is still checked, so the result is unchanged.
++		if( flagMask && !( pEdict->v.flags & flagMask ) )	// Does it meet the criteria?
+ 			continue;
+ 
+-		if( flagMask && !( pEdict->v.flags & flagMask ) )	// Does it meet the criteria?
++		if( pEdict->free )	// Not in use
+ 			continue;
+ 
+ 		if( mins.x > pEdict->v.absmax.x ||
+@@ -451,10 +454,11 @@ int UTIL_MonstersInSphere( CBaseEntity **pList, int listMax, const Vector &cente
+ 
+ 	for( int i = 1; i < gpGlobals->maxEntities; i++, pEdict++ )
+ 	{
+-		if( pEdict->free )	// Not in use
++		// Flags first (see UTIL_EntitiesInBox): freed edicts have flags cleared.
++		if( !( pEdict->v.flags & ( FL_CLIENT | FL_MONSTER ) ) )	// Not a client/monster ?
+ 			continue;
+ 
+-		if( !( pEdict->v.flags & ( FL_CLIENT | FL_MONSTER ) ) )	// Not a client/monster ?
++		if( pEdict->free )	// Not in use
+ 			continue;
+ 
+ 		// Use origin for X & Y since they are centered for all monsters
+@@ -505,10 +509,12 @@ CBaseEntity *UTIL_FindEntityInSphere( CBaseEntity *pStartEntity, const Vector &v
+ 	else
+ 		pentEntity = NULL;
+ 
+-	pentEntity = FIND_ENTITY_IN_SPHERE( pentEntity, vecCenter, flRadius );
+-
+-	if( !FNullEnt( pentEntity ) )
+-		return CBaseEntity::Instance( pentEntity );
++	while( !FNullEnt( pentEntity = FIND_ENTITY_IN_SPHERE( pentEntity, vecCenter, flRadius ) ) )
++	{
++		CBaseEntity *entity = CBaseEntity::Instance( pentEntity );
++		if( entity && entity->pev == &pentEntity->v )
++			return entity;
++	}
+ 	return NULL;
+ }
+ 
+@@ -1894,13 +1900,15 @@ void CSave::WritePositionVector( const char *pname, const float *value, int coun
+ 
+ void CSave::WriteFunction( const char *pname, void **data, int count )
+ {
+-	const char *functionName;
++	const char *functionName = NAME_FOR_FUNCTION( *data );
++	if( !functionName )
++	{
++		ALERT( at_error, "Unresolved entity callback %s. Saving an empty callback.\n", pname );
++		// WriteFields already counted this record. Restore reads an empty name as NULL.
++		functionName = "";
++	}
+ 
+-	functionName = NAME_FOR_FUNCTION( *data );
+-	if( functionName )
+-		BufferField( pname, strlen( functionName ) + 1, functionName );
+-	else
+-		ALERT( at_error, "Invalid function pointer in entity!\n" );
++	BufferField( pname, strlen( functionName ) + 1, functionName );
+ }
+ 
+ void EntvarsKeyvalue( entvars_t *pev, KeyValueData *pkvd )
+@@ -2327,39 +2335,53 @@ int CRestore::ReadEntVars( const char *pname, entvars_t *pev )
+ 
+ int CRestore::ReadFields( const char *pname, void *pBaseData, TYPEDESCRIPTION *pFields, int fieldCount )
+ {
+-	unsigned short i, token;
+-	int lastField, fileCount;
+-	HEADER header;
+-
+-	i = ReadShort();
+-	ASSERT( i == sizeof(int) );			// First entry should be an int
++	const int headerSize = 2 * sizeof( short );
++	if( !m_pdata || !m_pdata->pTokens || m_pdata->tokenCount <= 0 ||
++		m_pdata->size < 0 || m_pdata->size > m_pdata->bufferSize ||
++		m_pdata->bufferSize - m_pdata->size < headerSize + (int)sizeof( int ) )
++		return 0;
+ 
+-	token = ReadShort();
++	const unsigned short size = ReadShort();
++	const unsigned short token = ReadShort();
+ 
+-	// Check the struct name
+-	if( token != TokenHash(pname) )			// Field Set marker
++	// Compare the saved name without inserting a missing token during restore.
++	if( size != sizeof( int ) || token >= m_pdata->tokenCount ||
++		!m_pdata->pTokens[token] || strcmp( m_pdata->pTokens[token], pname ) != 0 )
+ 	{
+ 		//ALERT( at_error, "Expected %s found %s!\n", pname, BufferPointer() );
+ 		BufferRewind( 2 * sizeof( short ) );
+ 		return 0;
+ 	}
+ 
+-	// Skip over the struct name
+-	fileCount = ReadInt();						// Read field count
++	const int fileCount = ReadInt();
++	if( fileCount < 0 || fileCount > ( m_pdata->bufferSize - m_pdata->size ) / headerSize )
++		return 0;
+ 
+-	lastField = 0;								// Make searches faster, most data is read/written in the same order
++	int lastField = 0;							// Make searches faster, most data is read/written in the same order
+ 
+ 	// Clear out base data
+-	for( i = 0; i < fieldCount; i++ )
++	for( int i = 0; i < fieldCount; i++ )
+ 	{
+ 		// Don't clear global fields
+ 		if( !m_global || !( pFields[i].flags & FTYPEDESC_GLOBAL ) )
+ 			memset( ( (char *)pBaseData + pFields[i].fieldOffset ), 0, pFields[i].fieldSize * gSizes[pFields[i].fieldType] );
+ 	}
+ 
+-	for( i = 0; i < fileCount; i++ )
++	for( int i = 0; i < fileCount; i++ )
+ 	{
++		const int remaining = m_pdata->bufferSize - m_pdata->size;
++		if( remaining < headerSize )
++			return 0;
++
++		HEADER header;
+ 		BufferReadHeader( &header );
++		if( header.size > remaining - headerSize || header.token >= m_pdata->tokenCount ||
++			!m_pdata->pTokens[header.token] )
++		{
++			ALERT( at_error, "Invalid save field record in %s.\n", pname );
++			return 0;
++		}
++
+ 		lastField = ReadField( pBaseData, pFields, fieldCount, lastField, header.size, m_pdata->pTokens[header.token], header.pData );
+ 		lastField++;
+ 	}
+diff --git a/engine/cdll_int.h b/engine/cdll_int.h
+index 64620497..f3e95fdb 100644
+--- a/engine/cdll_int.h
++++ b/engine/cdll_int.h
+@@ -308,7 +308,11 @@ typedef struct cl_enginefuncs_s
+ 	int             (*pfnFilteredClientCmd)( const char *cmd );
+ } cl_enginefunc_t;
+ 
++#if defined( LAKESHARK_ESP32 ) && LAKESHARK_ENTITY_HISTORY == 32
++#define CLDLL_INTERFACE_VERSION 0x4c21
++#else
+ #define CLDLL_INTERFACE_VERSION	7
++#endif
+ 
+ #if __cplusplus
+ }
+diff --git a/public/build.h b/public/build.h
+index 5f4d861e..c9fbcea7 100644
+--- a/public/build.h
++++ b/public/build.h
+@@ -98,7 +98,9 @@ Then you can use another oneliner to query all variables:
+ //           PLATFORM DETECTION CODE
+ //
+ //================================================================
+-#if defined _WIN32
++#if defined LAKESHARK_ESP32
++	#define XASH_ESP32 1
++#elif defined _WIN32
+ 	#define XASH_WIN32 1
+ #elif defined __WATCOMC__ && defined __DOS__
+ 	#define XASH_DOS4GW 1

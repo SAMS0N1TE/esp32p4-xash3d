@@ -1,0 +1,12 @@
+diff --git a/font.cpp b/font.cpp
+--- a/font.cpp
++++ b/font.cpp
+@@ -185,7 +185,7 @@
+ 			id = staticFontId++;
+ 		}
+ 	}
+-	else
++	if( !impl )
+ 	{
+ 		for( int i = 0; i < staticFontPlatDar.getCount(); i++ )
+ 		{

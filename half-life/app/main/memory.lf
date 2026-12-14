@@ -1,0 +1,14 @@
+[scheme:xash_bss]
+entries:
+    bss -> extern_ram
+    common -> extern_ram
+
+[mapping:xash_host_memory]
+archive: libmain.a
+entries:
+    * (xash_bss)
+
+[mapping:xash_renderer_memory]
+archive: libref_soft_private.a
+entries:
+    * (xash_bss)
