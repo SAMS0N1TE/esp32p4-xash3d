@@ -132,5 +132,5 @@ It lands in the factory slot and boots straight into the menu. Saves go to `lake
   Built on <a href="https://github.com/FWGS/xash3d-fwgs">Xash3D FWGS</a>, <a href="https://github.com/FWGS/hlsdk-portable">hlsdk-portable</a>, <a href="https://github.com/lieff/minimp3">minimp3</a>, Espressif's ELF loader and <a href="https://github.com/giltal/ESP32_P4_3D_Engine">e3d</a>.<br>
   GPL-3.0, with the HLSDK parts under the Half-Life 1 SDK License. See <a href="THIRD_PARTY.md">THIRD_PARTY.md</a>.<br>
   Firmware built from this repo may only be shared free of charge.<br>
-  <sub>Half-Life is a trademark of Valve Corporation. Not affiliated with or endorsed by Valve.</sub>
+  <sub>The screen in the render is a frame captured from the port. Half-Life and its imagery belong to Valve Corporation. Not affiliated with or endorsed by Valve.</sub>
 </p>
