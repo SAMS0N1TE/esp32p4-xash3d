@@ -6,7 +6,6 @@
 
 <p align="center">
   Xash3D FWGS and the Half-Life game code, running natively on an ESP32-P4.<br>
-  Your own game files on a microSD card. No PC, no streaming, no emulator.
 </p>
 
 <p align="center">
