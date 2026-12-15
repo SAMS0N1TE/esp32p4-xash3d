@@ -1,6 +1,7 @@
 #include "common.h"
 #include "sound.h"
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -83,7 +84,12 @@ static void write_audio(void *context)
         }
     }
     xSemaphoreGive(writer_done);
+#ifdef LAKESHARK_XASH_TDISPLAY
+    // The owner releases the external stack after the last write.
+    for (;;) vTaskDelay(portMAX_DELAY);
+#else
     vTaskDelete(NULL);
+#endif
 }
 
 qboolean SNDDMA_Init(void)
@@ -111,7 +117,12 @@ qboolean SNDDMA_Init(void)
     snd.backend_name = "Waveshare ES8311 I2S";
     atomic_store(&running, true);
     atomic_store(&active, true);
+#ifdef LAKESHARK_XASH_TDISPLAY
+    if (xTaskCreatePinnedToCoreWithCaps(write_audio, "xash_audio", 4096, NULL, 6, &writer, 1,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+#else
     if (xTaskCreatePinnedToCore(write_audio, "xash_audio", 4096, NULL, 6, &writer, 1) != pdPASS) {
+#endif
         SNDDMA_Shutdown();
         return false;
     }
@@ -149,6 +160,9 @@ void SNDDMA_Shutdown(void)
     atomic_store(&running, false);
     if (writer) {
         xSemaphoreTake(writer_done, portMAX_DELAY);
+#ifdef LAKESHARK_XASH_TDISPLAY
+        vTaskDeleteWithCaps(writer);
+#endif
         writer = NULL;
     }
     if (snd.buffer) {

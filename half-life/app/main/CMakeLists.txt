@@ -364,6 +364,22 @@ void CL_EnsureEdicts( int maxclients )
 void CL_ClearEdicts( void )]=])
 adapt("${overlay}/cl_game.c" "${overlay}/cl_game.c" "#include \"common.h\""
     "#include \"common.h\"\n#include \"esp_heap_caps.h\"\n#include \"esp_log.h\"")
+if(LAKESHARK_XASH_TDISPLAY)
+    # Give HUD messages a fixed grid on the panel instead of filtering the
+    # credits texture down to a handful of software pixels per character.
+    adapt("${overlay}/cl_game.c" "${overlay}/cl_game.c"
+        "if( !pscrinfo ) return 0;"
+        [=[clgame.scrInfo.iCharHeight = 14;
+	for( int i = 32; i < 127; ++i ) clgame.scrInfo.charWidths[i] = 8;
+	if( !pscrinfo ) return 0;]=])
+    adapt("${overlay}/cl_game.c" "${overlay}/cl_game.c"
+        "return CL_DrawCharacter( x, y, number, color, &cls.creditsFont, flags );"
+        [=[extern int td_glyph( int, int, int, int, int, int, int, int );
+	if( number >= 32 && number < 127 &&
+		td_glyph( x, y, number, r, g, b, clgame.scrInfo.iWidth, clgame.scrInfo.iHeight ))
+		return 8;
+	return CL_DrawCharacter( x, y, number, color, &cls.creditsFont, flags );]=])
+endif()
 if(LAKESHARK_XASH_EXTENDED_PACKET_HISTORY)
     # Retain two full snapshots so a delayed acknowledgment can still name a delta base.
     set(packet_entries "( 2 * NUM_PACKET_ENTITIES )")
@@ -781,6 +797,12 @@ adapt("${overlay}/mod_bmodel.c" "${overlay}/mod_bmodel.c"
 		}
 		else ++info;
 ]=])
+if(LAKESHARK_XASH_TDISPLAY)
+    # The software renderer never reads the extra fullbright texture. Its
+    # only use of fb_texturenum is to free it when unloading the level.
+    adapt("${overlay}/mod_bmodel.c" "${overlay}/mod_bmodel.c"
+        "// Check for luma texture" "return; // base texture already uploaded")
+endif()
 set(preflight_generator "${CMAKE_CURRENT_LIST_DIR}/../../compile_map_preflight.py")
 set(server_game_source "${xash}/engine/server/sv_game.c")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${preflight_generator}"
@@ -1101,6 +1123,9 @@ if("$ENV{LAKESHARK_XASH_DB_HEADLESS}" STREQUAL "ON")
     set(display_source "${game}/common/display_headless.c")
 else()
     set(display_source "${game}/common/display.c")
+    if("$ENV{LAKESHARK_XASH_TDISPLAY}" STREQUAL "ON")
+        list(APPEND display_source "tdisplay.c" "td_menu.c")
+    endif()
 endif()
 idf_component_register(SRCS "host_main.c" "platform_esp32.c" "path_esp32.c" "input_esp32.c" ${host_sources} ${filesystem_sources}
     "${overlay}/library_suffix.c" "${overlay}/img_png.c" "${overlay}/sys_con.c" "${overlay}/sv_init.c" "${overlay}/sv_main.c"
@@ -1116,7 +1141,7 @@ idf_component_register(SRCS "host_main.c" "platform_esp32.c" "path_esp32.c" "inp
     "${xash}/engine/common/soundlib" "${xash}/engine/platform" "${xash}/engine/server"
     "${xash}/engine/client" "${xash}/engine/client/vgui" "${xash}/filesystem"
     "${xash}/3rdparty/miniz" "${game}/common" "${game}/components/ui_font" "${CMAKE_CURRENT_LIST_DIR}" ${mp3}
-    PRIV_REQUIRES esp_timer esp_psram lwip esp_lcd esp_driver_ppa esp_driver_ledc esp_driver_gpio waveshare_p4_touch
+    PRIV_REQUIRES esp_timer esp_psram lwip esp_lcd esp_mm esp_driver_i2c esp_driver_ppa esp_driver_ledc esp_driver_gpio waveshare_p4_touch
                   esp_driver_uart nvs_flash waveshare_p4_sd tk21 e3d app_update ${audio_requirements} ${native_requires}
     LDFRAGMENTS "memory.lf")
 # The upstream engine and filesystem are separate shared objects with private globals.
@@ -1148,6 +1173,9 @@ target_compile_options(${COMPONENT_LIB} PRIVATE
     "$<$<COMPILE_LANGUAGE:C,CXX>:-include;unistd.h>"
     -Wno-error=char-subscripts -Wno-error=pointer-sign -Wno-error=switch -Wno-error=address
     -Wno-error=format -Wno-error=unknown-pragmas -Wno-error=array-bounds -Wno-error=enum-compare -Wno-unused-function)
+if(LAKESHARK_XASH_TDISPLAY)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE LAKESHARK_XASH_TDISPLAY=1)
+endif()
 if(LAKESHARK_XASH_DB_HEADLESS)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE LAKESHARK_XASH_DB_HEADLESS=1)
 endif()

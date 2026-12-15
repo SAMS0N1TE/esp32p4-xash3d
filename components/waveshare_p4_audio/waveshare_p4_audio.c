@@ -1,3 +1,18 @@
+#ifdef LAKESHARK_XASH_TDISPLAY
+#define AUDIO_BUS I2C_NUM_1
+#define AUDIO_SDA GPIO_NUM_20
+#define AUDIO_SCL GPIO_NUM_21
+#define AUDIO_WS GPIO_NUM_9
+#define AUDIO_DATA GPIO_NUM_10
+#define AUDIO_PA (-1)
+#else
+#define AUDIO_BUS I2C_NUM_0
+#define AUDIO_SDA GPIO_NUM_7
+#define AUDIO_SCL GPIO_NUM_8
+#define AUDIO_WS GPIO_NUM_10
+#define AUDIO_DATA GPIO_NUM_9
+#define AUDIO_PA GPIO_NUM_53
+#endif
 #include "waveshare_p4_audio.h"
 #include "driver/i2c_master.h"
 #include "driver/i2s_std.h"
@@ -20,11 +35,13 @@ struct waveshare_p4_audio {
 
 static esp_err_t init_bus(waveshare_p4_audio *audio)
 {
-    if (i2c_master_get_bus_handle(I2C_NUM_0, &audio->bus) == ESP_OK) return ESP_OK;
+#ifndef LAKESHARK_XASH_TDISPLAY
+    if (i2c_master_get_bus_handle(AUDIO_BUS, &audio->bus) == ESP_OK) return ESP_OK;
+#endif
     const i2c_master_bus_config_t config = {
-        .i2c_port = I2C_NUM_0,
-        .sda_io_num = GPIO_NUM_7,
-        .scl_io_num = GPIO_NUM_8,
+        .i2c_port = AUDIO_BUS,
+        .sda_io_num = AUDIO_SDA,
+        .scl_io_num = AUDIO_SCL,
         .clk_source = I2C_CLK_SRC_DEFAULT,
         .glitch_ignore_cnt = 7,
         .flags.enable_internal_pullup = true,
@@ -46,8 +63,8 @@ static esp_err_t init_i2s(waveshare_p4_audio *audio, uint32_t rate)
         .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(rate),
         .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO),
         .gpio_cfg = {
-            .mclk = GPIO_NUM_13, .bclk = GPIO_NUM_12, .ws = GPIO_NUM_10,
-            .dout = GPIO_NUM_9, .din = I2S_GPIO_UNUSED,
+            .mclk = GPIO_NUM_13, .bclk = GPIO_NUM_12, .ws = AUDIO_WS,
+            .dout = AUDIO_DATA, .din = I2S_GPIO_UNUSED,
         },
     };
     result = i2s_channel_init_std_mode(audio->tx, &standard);
@@ -60,7 +77,7 @@ static esp_err_t init_i2s(waveshare_p4_audio *audio, uint32_t rate)
 static esp_err_t init_codec(waveshare_p4_audio *audio, uint32_t rate, unsigned volume)
 {
     audio_codec_i2c_cfg_t i2c_config = {
-        .port = I2C_NUM_0, .addr = ES8311_CODEC_DEFAULT_ADDR, .bus_handle = audio->bus,
+        .port = AUDIO_BUS, .addr = ES8311_CODEC_DEFAULT_ADDR, .bus_handle = audio->bus,
     };
     audio_codec_i2s_cfg_t i2s_config = {.port = I2S_NUM_0, .tx_handle = audio->tx};
     audio->control = audio_codec_new_i2c_ctrl(&i2c_config);
@@ -71,7 +88,7 @@ static esp_err_t init_codec(waveshare_p4_audio *audio, uint32_t rate, unsigned v
         .ctrl_if = audio->control,
         .gpio_if = audio->gpio,
         .codec_mode = ESP_CODEC_DEV_WORK_MODE_DAC,
-        .pa_pin = GPIO_NUM_53,
+        .pa_pin = AUDIO_PA,
         .use_mclk = true,
         .hw_gain = {.pa_voltage = 5, .codec_dac_voltage = 3.3f},
     };

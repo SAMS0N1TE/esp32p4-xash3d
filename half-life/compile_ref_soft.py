@@ -1098,6 +1098,63 @@ static qboolean R_StudioComputeBBox( vec3_t bbox[8] )
     })
 
 
+def clip_brush_faces(output):
+    # A large moving brush (the tram) straddles several leaves. Reject a
+    # whole face before splitting it into those leaves, using the very same
+    # model-space planes as R_RenderBmodelFace. Leave a margin for roundoff.
+    # Projecting edge endpoints is a hot path. Keep the subtracted vector
+    # in registers across the three dot products from r_misc.c.
+    rast = output / "r_rast.c"
+    adapt(rast, rast, {
+        "static void R_EmitEdge( mvertex_t *pv0, mvertex_t *pv1 )":
+            """static inline void R_EdgeTransform( const vec3_t in, vec3_t out )
+{
+	out[0] = DotProduct( in, RI.vright );
+	out[1] = DotProduct( in, RI.vup );
+	out[2] = DotProduct( in, RI.vforward );
+}
+
+static void R_EmitEdge( mvertex_t *pv0, mvertex_t *pv1 )""",
+        "\n\t\tTransformVector( local, transformed );": "\n\t\tR_EdgeTransform( local, transformed );",
+        "\n\tTransformVector( local, transformed );": "\n\tR_EdgeTransform( local, transformed );",
+    })
+    bsp = output / "r_bsp.c"
+    adapt(bsp, bsp, {
+        "static void R_RecursiveClipBPoly( model_t *mod, bedge_t *pedges, mnode_t *pnode, msurface_t *psurf )":
+            """static qboolean R_BrushFaceOutside( const bedge_t *edges, int count )
+{
+	for( unsigned mask = r_clipflags & 15; mask; mask &= mask - 1 )
+	{
+		const clipplane_t *plane = &qfrustum.view_clipplanes[__builtin_ctz( mask )];
+		int j = 0;
+		// Every vertex is the start of an edge in the closed winding.
+		while( j < count && DotProduct( edges[j].v[0]->position, plane->normal ) < plane->dist - 0.125f )
+			++j;
+		if( j == count )
+			return true;
+	}
+	return false;
+}
+
+static void R_RecursiveClipBPoly( model_t *mod, bedge_t *pedges, mnode_t *pnode, msurface_t *psurf )""",
+        "R_RecursiveClipBPoly( pmodel, pbedge, topnode, psurf );":
+            """if( !R_BrushFaceOutside( pbedge, j ))
+			R_RecursiveClipBPoly( pmodel, pbedge, topnode, psurf );""",
+        "// clip edges to BSP plane":
+            """// Adjacent edges of the input winding share a vertex. After a split
+	// the list may be reversed or disconnected, so check identity first.
+	mvertex_t *previous = NULL;
+	float previous_dist = 0;
+	// clip edges to BSP plane""",
+        "lastdist = DotProduct( plastvert->position, tplane.normal )":
+            "lastdist = plastvert == previous ? previous_dist : DotProduct( plastvert->position, tplane.normal )",
+        "dist = DotProduct( pvert->position, tplane.normal ) - tplane.dist;":
+            """dist = DotProduct( pvert->position, tplane.normal ) - tplane.dist;
+		previous = pvert;
+		previous_dist = dist;""",
+    })
+
+
 def defer_studio_attributes(output):
     # A studio vertex's colour and texture coordinate were computed for every
     # strip vertex, although most triangles are then rejected as back faces or
@@ -1109,7 +1166,7 @@ def defer_studio_attributes(output):
         "void R_EmitStudioVertex( const float *xyz, unsigned int index );":
             """void R_EmitStudioVertex( const float *xyz, unsigned int index );
 void R_BeginStudioDeferredMesh( void ( *resolve )( const short *cmd ));
-void R_EmitStudioVertexDeferred( const float *xyz, unsigned int index, const short *cmd );""",
+void R_DrawDeferredRun( const vec3_t *verts, const short *cmd, int count );""",
     })
     tri = output / "r_triapi.c"
     adapt(tri, tri, {
@@ -1168,7 +1225,7 @@ static void R_RenderStudioTriangle( int a, int b, int c )
 	R_RenderTriangle( &triv[a], &triv[b], &triv[c] );
 }
 
-void R_EmitStudioVertexDeferred( const float *xyz, unsigned int index, const short *cmd )
+static inline __attribute__((always_inline)) void R_EmitStudioVertexDeferred( const float *xyz, unsigned int index, const short *cmd )
 {
 	// Keep each projection live until the strip or fan releases it.
 	const int dst = mode == TRI_TRIANGLE_STRIP ? n : vertcount;
@@ -1213,6 +1270,14 @@ void R_EmitStudioVertexDeferred( const float *xyz, unsigned int index, const sho
 		}
 		else vertcount = 0;
 	}
+}
+
+// Consume a whole fan or strip here. Keep the ring and the projection cache
+// in the same translation unit, without a cross-file call for every vertex.
+void R_DrawDeferredRun( const vec3_t *verts, const short *cmd, int count )
+{
+	for( ; count > 0; --count, cmd += 4 )
+		R_EmitStudioVertexDeferred( verts[cmd[0]], cmd[0], cmd );
 }""",
     })
     studio = output / "r_studio.c"
@@ -1256,14 +1321,16 @@ static void R_StudioDrawNormalMesh( short *ptricmds, vec3_t *pstudionorms, float
 		else
 			TriBegin( TRI_TRIANGLE_STRIP );
 
+		if( deferred )
+		{
+			R_DrawDeferredRun( g_studio.verts, ptricmds, i );
+			ptricmds += 4 * i;
+			last = ptricmds - 4;
+			TriEnd();
+			continue;
+		}
 		for( ; i > 0; i--, ptricmds += 4 )
 		{
-			if( deferred )
-			{
-				R_EmitStudioVertexDeferred( g_studio.verts[ptricmds[0]], ptricmds[0], ptricmds );
-				last = ptricmds;
-				continue;
-			}
 			R_StudioSetColorBegin( ptricmds, pstudionorms );
 
 			TriTexCoord2f( ptricmds[2] * s, ptricmds[3] * t );
@@ -2070,6 +2137,7 @@ def main():
         compact_lighting(root / "ref/soft", output, args.fuse_light_rb)
         optimize_vertex_and_clip(root / "ref/soft", output)
         single_precision_rounding(root / "ref/soft", output)
+        clip_brush_faces(output)
         defer_studio_attributes(output)
         occlude_studio_models(output)
         studio_light_table(output)

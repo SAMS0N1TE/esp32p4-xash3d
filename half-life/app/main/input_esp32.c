@@ -11,6 +11,10 @@
 #include "esp_timer.h"
 #include "nvs.h"
 #include "pad.h"
+#ifdef LAKESHARK_XASH_TDISPLAY
+#include "tdisplay.h"
+#include "td_menu.h"
+#endif
 #include "ls_theme.h"
 #include "ui_draw.h"
 #include "profile_esp32.h"
@@ -67,6 +71,9 @@ static int64_t move_until;
 static float move_x, move_y;
 static uint8_t move_buttons;
 static bool report_status;
+#ifdef LAKESHARK_XASH_TDISPLAY
+static bool td_in_title, td_title_quit;
+#endif
 static char receiving_command;
 static size_t transition_length;
 static char transition_request[96];
@@ -74,7 +81,13 @@ static char transition_request[96];
 
 void xash_input_init(void)
 {
-#ifdef LAKESHARK_XASH_DB_HEADLESS
+#if defined(LAKESHARK_XASH_TDISPLAY)
+    settings_defaults(&settings);
+    settings.brightness = 78;
+    audio_volume = 25;
+    dual_ready = true;
+    touch_ready = true; // Checked before mounting the card.
+#elif defined(LAKESHARK_XASH_DB_HEADLESS)
     settings_defaults(&settings);
 #else
     settings_load(&settings);
@@ -127,6 +140,9 @@ bool xash_audio_muted(void)
 
 static esp_err_t save_preference(const char *key, uint8_t value)
 {
+#ifdef LAKESHARK_XASH_TDISPLAY
+    return ESP_OK;
+#endif
     nvs_handle_t store;
     esp_err_t result = nvs_open("lsgame", NVS_READWRITE, &store);
     if (result == ESP_OK) {
@@ -161,7 +177,9 @@ static void change_brightness(int step)
     if (level == settings.brightness) return;
     settings.brightness = level;
     ESP_ERROR_CHECK_WITHOUT_ABORT(game_display_brightness(level));
+#ifndef LAKESHARK_XASH_TDISPLAY
     ESP_ERROR_CHECK_WITHOUT_ABORT(settings_save(&settings));
+#endif
     ESP_LOGI("xash_input", "Brightness %d%%", level);
 }
 
@@ -269,6 +287,74 @@ static bool newest_save(char *name, size_t size)
     return found;
 }
 
+#ifdef LAKESHARK_XASH_TDISPLAY
+#ifdef LAKESHARK_XASH_DIAGNOSTICS
+static void diagnostic_input(tk21_state *pad, int64_t now);
+#endif
+// The desktop title menu leaves only a few rows of pixels for each touch.
+// Select the launch action before allocating the engine's map and client.
+int td_title(char *save, size_t size)
+{
+    bool saved = newest_save(save, size);
+    if (saved && (strspn(save,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != strlen(save)))
+        saved = false;
+    int selected=saved?1:0, action=3;
+    bool pointing=false, redraw=true;
+    if (game_display_init()!=ESP_OK) return 3;
+    td_load_options();
+    uint16_t *background=td_background();
+    ESP_LOGI("xash_title","Touch menu ready, continue=%d background=%d",saved,background!=NULL);
+    for (;;) {
+#ifdef LAKESHARK_XASH_DIAGNOSTICS
+        tk21_state cmd = {0};
+        td_in_title = true;
+        diagnostic_input(&cmd, esp_timer_get_time());
+        td_in_title = false;
+        if (td_title_quit) break;
+        if (report_status) {
+            report_status = false;
+            ESP_LOGI("xash_title","Main menu visible=1");
+        }
+#endif
+        float yaw=0,pitch=0;
+        pad_state keys=td_input(true,true,&yaw,&pitch);
+        int x,y;
+        bool down=td_pointer(&x,&y), tap=down && !pointing;
+        pointing=down;
+        if (td_options_open) {
+            td_edit_options(keys.pressed,tap,x,y);
+        } else {
+            if (keys.pressed & XB_B) break;
+            if (keys.pressed & (XB_UP|XB_DOWN|XB_LEFT|XB_RIGHT)) {
+                int step=keys.pressed & (XB_UP|XB_LEFT)?4:1;
+                do selected=(selected+step)%5; while (selected==1 && !saved);
+            }
+            bool go=(keys.pressed & XB_A)!=0;
+            if (tap && x<144 && y>=29 && y<114 && (saved || (y-29)/17!=1)) {
+                selected=(y-29)/17;
+                go=true;
+            }
+            if (go && (selected!=1 || saved)) {
+                if (selected==3) td_open_options();
+                else { action=selected; break; }
+            }
+        }
+        if (redraw || keys.pressed || tap) {
+            uint16_t *fb=game_display_buffer();
+            td_clear_text();
+            if (td_options_open) td_draw_options(fb);
+            else td_draw_title(fb,background,saved,selected);
+            if (game_display_present()!=ESP_OK || game_display_wait_visible()!=ESP_OK ||
+                game_display_brightness(xash_brightness())!=ESP_OK) break;
+            redraw=false;
+        }
+        vTaskDelay(pdMS_TO_TICKS(15));
+    }
+    free(background);
+    return action;
+}
+#endif
+
 static void pause_input(tk21_state pad)
 {
     // A trial mapping is live: only A (keep) counts until it is kept or reverts.
@@ -337,6 +423,10 @@ static void pause_input(tk21_state pad)
         break;
     }
     case CONTROLS:
+#ifdef LAKESHARK_XASH_TDISPLAY
+        td_open_options();
+        break;
+#endif
         controls_open = true;
         controls_row = CONTROL_TOUCH;
         stick_neutral = false;
@@ -345,12 +435,20 @@ static void pause_input(tk21_state pad)
         xash_set_audio_muted(!xash_audio_muted());
         break;
     case LIGHT:
+#ifdef LAKESHARK_XASH_TDISPLAY
+        change_brightness(settings.brightness >= 90 ? 15 - settings.brightness : 15);
+#endif
         break;
     case EXIT:
         Cbuf_AddText("quit\n");
         break;
     case TITLE:
+#ifdef LAKESHARK_XASH_TDISPLAY
+        pause_close();
+        Cbuf_AddText("disconnect\n");
+#else
         xash_return_to_title();
+#endif
         break;
     }
 }
@@ -382,6 +480,11 @@ static void retail_menu_input(tk21_state pad, int64_t now)
     if (pad.pressed & (PAD_B | PAD_MENU)) menu_key(K_ESCAPE);
     else if (pad.pressed & PAD_A) menu_key(K_ENTER);
     if (!touch_ready || !retail_menu_open()) return;
+#ifdef LAKESHARK_XASH_TDISPLAY
+    int x, y;
+    bool down = td_pointer(&x, &y);
+    if (down) UI_MouseMove(x, y);
+#else
 
     waveshare_p4_touch_sample touch;
     esp_err_t result = waveshare_p4_touch_read(&touch);
@@ -392,6 +495,7 @@ static void retail_menu_input(tk21_state pad, int64_t now)
         int y = bound(0, (int)touch.x * GAME_HEIGHT / 480, GAME_HEIGHT - 1);
         UI_MouseMove(x, y);
     }
+#endif
     if (down != menu_touch) Key_Event(K_MOUSE1, down);
     menu_touch = down;
 }
@@ -521,6 +625,22 @@ static void diagnostic_command_byte(uint8_t byte, int64_t now)
         const char *map_chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-";
         const char *landmark_chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-/";
         transition_request[transition_length] = '\0';
+#ifdef LAKESHARK_XASH_TDISPLAY
+        if (command == '@') {
+            if (transition_length && transition_length<=3 &&
+                strspn(transition_request, "0123456789")==transition_length)
+                td_test_key((unsigned)atoi(transition_request));
+            transition_length=0;
+            return;
+        }
+        if (command == 'T') {
+            int id, x, y, end = 0;
+            if (sscanf(transition_request, "%1d %5d %5d%n", &id, &x, &y, &end) == 3 &&
+                transition_request[end] == 0) td_test_contact(id, x, y);
+            transition_length = 0;
+            return;
+        }
+#endif
         if (command == 'P') {
             diagnostic_motion(now);
             transition_length = 0;
@@ -572,7 +692,15 @@ static void diagnostic_input(tk21_state *pad, int64_t now)
             diagnostic_command_byte(bytes[i], now);
             continue;
         }
+#ifdef LAKESHARK_XASH_TDISPLAY
+        // No engine command buffer or game heap exists on the touch title.
+        if (td_in_title && !strchr("TC@?q", bytes[i])) continue;
+#endif
         switch (bytes[i]) {
+#ifdef LAKESHARK_XASH_TDISPLAY
+        case '@': case 'T': receiving_command = bytes[i]; break;
+        case 'C': td_capture_scanout(); break;
+#endif
         case 'c': xash_capture_frame(); break;
         case 'f': xash_hold_scanout(); break;
         case 'p': pad->pressed |= PAD_MENU; break;
@@ -624,7 +752,11 @@ static void diagnostic_input(tk21_state *pad, int64_t now)
         case 'H': xash_profile_request_surface_cache(3); break;
         case 'm': Cbuf_AddText("map c1a0\n"); break;
         case 'L': case 'P': case 'B': case 'M': case 'X': receiving_command = bytes[i]; break;
-        case 'q': Cbuf_AddText("quit\n"); break;
+        case 'q':
+#ifdef LAKESHARK_XASH_TDISPLAY
+            if (td_in_title) { td_title_quit = true; break; }
+#endif
+            Cbuf_AddText("quit\n"); break;
         case 'Z': system_open = !system_open; break;  // System panel (normally: hold Start)
         case '?': report_status = true; break;
         }
@@ -639,6 +771,18 @@ static void diagnostic_input(tk21_state *pad, int64_t now)
 
 static void apply_performance(void)
 {
+#ifdef LAKESHARK_XASH_TDISPLAY
+    perf_occlusion = (td_video.flags & TD_CULL) != 0;
+    perf_dlights = (td_video.flags & TD_LIGHTS) != 0;
+    perf_weapon = (td_video.flags & TD_HANDS) != 0;
+    perf_dither = (td_video.flags & TD_DITHER) != 0;
+    fps_mode = td_video.fps;
+    td_set_shadow_lift((td_video.flags & TD_LIFT) != 0);
+    static const float scale[] = {1.5f, 1.0f, .70f};
+    Cvar_SetValue("sw_mipscale", scale[td_video.detail]);
+    ESP_LOGI("video", "Applied flags=%u mip=%.2f fps=%u", td_video.flags,
+             Cvar_VariableValue("sw_mipscale"), fps_mode);
+#endif
     r_studio_occlusion = perf_occlusion ? 2 : 0;
     Cvar_SetValue("r_dynamic", perf_dlights);
     Cvar_SetValue("r_drawviewmodel", perf_weapon);
@@ -742,7 +886,11 @@ void xash_input_frame(void)
     tk21_state pad = {0};
     dual_pad dual = {0};
     if (dual_ready) {
+#ifdef LAKESHARK_XASH_TDISPLAY
+        dual = td_input(in_retail_menu || pause_open || system_open, in_retail_menu, &yaw_delta, &pitch_delta);
+#else
         dual = read_dual();
+#endif
         pad.x = dual.lx;
         pad.y = dual.ly;
     } else if (controller_ready) {
@@ -802,6 +950,13 @@ void xash_input_frame(void)
     menu_direction = 0;
     // Start: a tap pauses (on release), holding it 0.8 s opens System. Serial
     // test presses arrive without a hold and count as taps.
+#ifdef LAKESHARK_XASH_TDISPLAY
+    if (pause_open && !td_options_open && (pad.pressed & PAD_B)) {
+        pad.pressed &= ~PAD_B;
+        pad.pressed |= PAD_MENU;
+    }
+    pad.held &= ~PAD_MENU;
+#endif
     const bool start_held = pad.held & PAD_MENU;
     bool start_tap = false;
     if (pad.pressed & PAD_MENU) {
@@ -832,7 +987,27 @@ void xash_input_frame(void)
     } else if (system_open) {
         system_input(pad);
     } else if (pause_open) {
+#ifdef LAKESHARK_XASH_TDISPLAY
+        // Two columns of four touch targets. A tap activates the row.
+        static bool pointing;
+        int x, y;
+        bool down = td_pointer(&x, &y);
+        bool tap = down && !pointing;
+        pointing = down;
+        if (td_options_open) {
+            td_options before = td_video;
+            td_edit_options(dual.pressed, tap, x, y);
+            if (memcmp(&before, &td_video, sizeof(before))) apply_performance();
+        } else {
+            if (tap && y >= 20 && y < 116 && (xash_use_retail_menu() || x < 100 || y < 92)) {
+                selection = (x >= 100 ? 4 : 0) + (y - 20) / 24;
+                pad.pressed |= PAD_A;
+            }
+            pause_input(pad);
+        }
+#else
         pause_input(pad);
+#endif
     } else if (!dual_ready && (pad.pressed & PAD_ALT)) {
         look_mode = !look_mode;
         hint_until = now + 1600000;
@@ -842,7 +1017,9 @@ void xash_input_frame(void)
     const bool menu_up = pause_open || system_open;
     const bool in_game = !menu_up && cls.key_dest == key_game && !cl.paused && !cl.intermission;
     if (!in_game) pitch_delta = yaw_delta = 0;
+#ifndef LAKESHARK_XASH_TDISPLAY
     touch_look(in_game);
+#endif
     if (dual_ready) {
         const bool playing = !menu_up && cls.key_dest == key_game;
         dual_buttons(playing ? dual.held & ~XB_START : 0);
@@ -1037,6 +1214,9 @@ void xash_draw_controls(uint16_t *pixels)
 {
     ui_pal = overlay_themes[settings.theme < 3 ? settings.theme : 0]->palette;
     const uint16_t hue = ui_pal[11];
+#ifdef LAKESHARK_XASH_TDISPLAY
+    if (pause_open || system_open || cls.state != ca_active) td_clear_text();
+#endif
     const int next = GameState->nextstate;
     if (cls.state == ca_active && !GameState->backgroundMap &&
         (next == STATE_CHANGELEVEL || next == STATE_LOAD_LEVEL || next == STATE_LOAD_GAME)) {
@@ -1065,6 +1245,20 @@ void xash_draw_controls(uint16_t *pixels)
 
     // Dim the game, then a framed panel with the map cut into its border.
     darken(pixels, 0, 0, GAME_WIDTH, GAME_HEIGHT);
+#ifdef LAKESHARK_XASH_TDISPLAY
+    if (td_options_open) { td_draw_options(pixels); return; }
+    const uint16_t amber=0xfd87;
+    td_label(8, 2, "HALF-LIFE   /   PAUSED", 3, amber);
+    const char *names[] = {"Resume", "Save Game", "Load Game", "Options",
+        xash_audio_muted() ? "Unmute" : "Mute", "Brightness", "LakeShark", "Main Menu"};
+    for (int i = 0; i < (xash_use_retail_menu() ? PAUSE_ROWS : TITLE); ++i) {
+        int x = 4 + 100 * (i / 4), y = 20 + 24 * (i % 4);
+        ui_rect(pixels, x, y, 92, 22, i == selection ? 0x59e2 : 0x3185);
+        if (i == selection) ui_rect(pixels, x, y, 2, 22, amber);
+        td_label(x + 6, y + 4, names[i], 4, i == selection ? amber : 0xffbd);
+    }
+    return;
+#endif
     const int left = 14, top = 12, width = GAME_WIDTH - 28, height = GAME_HEIGHT - 24;
     ui_frame_box(pixels, left, top, width, height, hue);
     tab(pixels, left + 8, top, controls_open ? "CONTROLS" : "PAUSED", hue);

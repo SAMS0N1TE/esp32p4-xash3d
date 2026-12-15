@@ -1,0 +1,176 @@
+--- a/main/ls_ota.h
++++ b/main/ls_ota.h
+@@ -11,6 +11,10 @@
+ /* The ota.state value, the ota.step action and the first-boot check of a
+    freshly installed build. Once, beside the other built-in values. */
+ void ls_ota_publish(void);
++#if CONFIG_LS_BOARD_T_DISPLAY_P4 && CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE
++void ls_ota_register_game(void);
++#endif
++
+
+ /* Shared TLS trust, deadline and OTA-host fallback for signed data downloads.
+  * A token is only sent to these hosts; token-bearing redirects are refused.
+--- a/main/ls_ota.c
++++ b/main/ls_ota.c
+@@ -976,7 +976,10 @@
+        instead of offering it as if it were new. */
+     const esp_partition_t *bad = esp_ota_get_last_invalid_partition();
+     esp_app_desc_t d;
+-    if (bad && esp_ota_get_partition_description(bad, &d) == ESP_OK)
++    /* Exiting a game deliberately rolls back its trial. Keep this out
++       of the failed firmware update notice. */
++    if (bad && esp_ota_get_partition_description(bad, &d) == ESP_OK &&
++        strncmp(d.project_name, "lakeshark_hl_tdp4", sizeof(d.project_name)))
+         snprintf(s_failed, sizeof(s_failed), "%s", d.version);
+     return ESP_OK;
+ }
+@@ -1073,6 +1076,125 @@
+     default:          return LS_ACT_FAILED;
+     }
+ }
++
++
++#if CONFIG_LS_BOARD_T_DISPLAY_P4 && CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE
++#include "tui/ls_icons.h"
++#include "esp_rom_sys.h"
++#include <sys/stat.h>
++
++static tui_rect game_play, game_back;
++static const char *game_note = "Quit to return to LakeShark";
++
++static esp_err_t game_slot(void *start)
++{
++    const esp_partition_t *home = esp_ota_get_running_partition();
++    const esp_partition_t *boot = esp_ota_get_boot_partition();
++    const esp_partition_t *game = esp_ota_get_next_update_partition(NULL);
++    esp_app_desc_t desc;
++    esp_ota_img_states_t state;
++    if (!home || !game || !boot || home->address != boot->address ||
++        home->subtype != ESP_PARTITION_SUBTYPE_APP_OTA_0 || home->address != 0x10000 ||
++        game->subtype != ESP_PARTITION_SUBTYPE_APP_OTA_1 || game->address != 0x490000 ||
++        home->size != 0x480000 || game->size != 0x480000 ||
++        esp_ota_get_partition_description(game, &desc) != ESP_OK ||
++        strncmp(desc.project_name, "lakeshark_hl_tdp4", sizeof(desc.project_name)))
++        return ESP_ERR_NOT_FOUND;
++    if (!start) return ESP_OK;
++    if (esp_ota_get_state_partition(home, &state) != ESP_OK || state != ESP_OTA_IMG_VALID)
++        return ESP_ERR_INVALID_STATE;
++    return esp_ota_set_boot_partition(game);
++}
++
++static void game_start(void)
++{
++    if (!ls_ota_c6_acquire()) {
++        game_note = "Update busy or still on trial";
++        return;
++    }
++    struct stat file;
++    if (stat("/sdcard/valve/maps/c0a0.bsp", &file) != 0 ||
++        stat("/sdcard/valve/halflife.wad", &file) != 0) {
++        game_note = "Check the valve folder on SD";
++    } else if (ls_nvs_run(game_slot, &game_play, 0) != ESP_OK) {
++        game_note = "Game slot unavailable";
++    } else {
++        ls_panel_blank(BLANK_FADE_MS);
++        vTaskDelay(pdMS_TO_TICKS(80));
++        // Reset both SDMMC slots including the hosted C6 link. A CPU-only
++        // restart can leave the card timing out on its first data request.
++        esp_rom_software_reset_system();
++    }
++    ls_ota_c6_release();
++}
++
++static void game_enter(void)
++{
++    game_note = "Quit to return to LakeShark";
++    game_play = game_back = tui_rect_make(0,0,0,0);
++}
++
++static void game_draw(tui_surface *sf, tui_rect a)
++{
++    const int mid = a.x + a.w/2, y = a.y + a.h/2;
++    const uint8_t ink = TUI_ATTR(TUI_CYAN | TUI_BRIGHT, TUI_BLACK);
++    tui_fill(sf, a, ' ', TUI_ATTR(TUI_WHITE, TUI_BLACK));
++    if (a.w < 28 || a.h < 9) {
++        game_play = game_back = tui_rect_make(0,0,0,0);
++        tui_put_str(sf, a, a.x, a.y, "Open full screen", ink);
++        return;
++    }
++    tui_put_str(sf, a, mid-5, y-4, "HALF-LIFE", ink);
++    tui_put_str(sf, a, mid-11, y-2, "Restarts into the game", TUI_ATTR(TUI_WHITE,TUI_BLACK));
++    tui_put_str(sf, a, mid-(int)strlen(game_note)/2, y-1, game_note, ink);
++    game_play = tui_rect_make(mid-13,y+1,12,3);
++    game_back = tui_rect_make(mid+1,y+1,12,3);
++    const uint8_t go = TUI_ATTR(TUI_BLACK,TUI_CYAN), back = TUI_ATTR(TUI_BLACK,TUI_WHITE);
++    tui_fill(sf, game_play, ' ', go);
++    tui_fill(sf, game_back, ' ', back);
++    tui_put_str(sf, game_play, mid-9, y+2, "PLAY", go);
++    tui_put_str(sf, game_back, mid+5, y+2, "BACK", back);
++}
++
++static bool game_hit(tui_rect b, int x, int y)
++{
++    return x >= b.x && x < b.x+b.w && y >= b.y && y < b.y+b.h;
++}
++
++static bool game_touch(int x, int y)
++{
++    if (game_hit(game_play,x,y)) game_start();
++    else if (game_hit(game_back,x,y)) {
++        const ls_app_t *home = ls_app_by_id("home");
++        ls_tui_screen_show(home ? ls_tui_screen_index_of(home->screen) : 0);
++    }
++    return true;
++}
++
++void ls_ota_register_game(void)
++{
++    ls_panel_fb_t fb;
++    if (!ls_panel_fb(&fb) || fb.width != 568 || fb.height != 1232 ||
++        ls_nvs_run(game_slot, NULL, 0) != ESP_OK) return;
++    static const ls_app_doc_t doc = {
++        .purpose = "Restart into the installed Half-Life engine.",
++        .records = LS_APP_RECORDS_AUTOMATIC,
++        .record_note = "Game settings and saves stay on the card.",
++        .gps = LS_APP_GPS_UNUSED
++    };
++    static const ls_tui_screen_t screen = {
++        .name = "HALF-LIFE", .hint = "PLAY  restart into game",
++        .enter = game_enter, .draw = game_draw, .touch = game_touch
++    };
++    const ls_app_t app = {
++        .id = "halflife", .name = "HALF-LIFE", .sub = "Xash3D",
++        .hue = TUI_CYAN, .cat = LS_APP_EXTRA, .icon = LS_ICON_CHIP,
++        .screen = &screen, .doc = &doc
++    };
++    int rc = ls_app_register(&app);
++    if (rc < 0) ESP_LOGW(TAG, "Half-Life: %s", ls_app_register_why(rc));
++}
++#endif
+
+ void ls_ota_publish(void)
+ {
+--- a/main/compact_ui.cpp
++++ b/main/compact_ui.cpp
+@@ -1743,6 +1743,9 @@
+                 LS_APP_EXTRA, &ls_scr_store, nullptr, &ls_doc_store };
+             const int rc = ls_app_register(&store);
+             if (rc < 0) ESP_LOGE("tdp_ui", "could not register app store: %s", ls_app_register_why(rc));
++#if CONFIG_LS_BOARD_T_DISPLAY_P4 && CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE
++            ls_ota_register_game();
++#endif
+             ls_netui_register();            /* CHAT and the after-crash report offer */
+         }
+         /* PACKS: the frequency data packs on the card. A globe over a list. */
+--- a/components/apps/tui/ls_home_layout.c
++++ b/components/apps/tui/ls_home_layout.c
+@@ -51,7 +51,7 @@
+     "= USER|Games + yours|@cat_user|#blue|!user\n"
+     " music\n reminder\n"
+     " + GAMES|Play\n"
+-    "  carrier\n  pinball\n  fishnoid\n  dice\n  dice3d\n  meshling\n  board_gamepad\n"
++    "  halflife\n  carrier\n  pinball\n  fishnoid\n  dice\n  dice3d\n  meshling\n  board_gamepad\n"
+     " + DEV & TEST|SDK samples|!dev\n"
+     "  example\n  custom_decoder\n  decoder-viewer\n  desktop_export\n  hackrf_signal\n"
+     "  tcp_probe\n  service_logger\n  service_notifier\n  lora_hunt_demo\n  topic_reader\n"

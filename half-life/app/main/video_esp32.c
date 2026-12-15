@@ -231,22 +231,49 @@ static void par_chunks(void)
     }
 }
 
+#ifdef LAKESHARK_XASH_TDISPLAY
+#include "tdisplay.h"
+
+// The game thread owns this flag. Use the idle renderer worker to read
+// the next touch sample while the game mixes audio. Join before reading
+// the result or assigning the worker any more rendering.
+static bool polling_touch;
+void td_finish_poll(void)
+{
+    if (!polling_touch) return;
+    xSemaphoreTake(par_done, portMAX_DELAY);
+    polling_touch = false;
+}
+#endif
+
 static void par_task(void *context)
 {
     (void)context;
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        par_chunks();
+#ifdef LAKESHARK_XASH_TDISPLAY
+        if (!par_job.fn) td_poll();
+        else
+#endif
+            par_chunks();
         xSemaphoreGive(par_done);
     }
 }
 
 void xash_parallel_for(xash_range_fn fn, void *context, int count, int chunk)
 {
+#ifdef LAKESHARK_XASH_TDISPLAY
+    td_finish_poll();
+#endif
     if (!par_worker && !par_unavailable) {
         par_done = xSemaphoreCreateBinary();
         if (!par_done ||
+#ifdef LAKESHARK_XASH_TDISPLAY
+            xTaskCreatePinnedToCoreWithCaps(par_task, "xash_par", 3072, NULL, 5, &par_worker, 1,
+                                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+#else
             xTaskCreatePinnedToCore(par_task, "xash_par", 3072, NULL, 5, &par_worker, 1) != pdPASS) {
+#endif
             if (par_done) vSemaphoreDelete(par_done);
             par_done = NULL;
             par_worker = NULL;
@@ -275,6 +302,39 @@ static struct {
     int dst_stride, src_stride, width;
 } convert_job;
 
+#ifdef LAKESHARK_XASH_TDISPLAY
+// Lift the near-black tones on AMOLED without a 128 KiB palette or a
+// second pass over the frame. Black and white remain the endpoints.
+static uint16_t tone_rg[2048], tone_b[32];
+
+static unsigned tone(unsigned v, unsigned maxval)
+{
+    const unsigned d=100*maxval+135*v;
+    return (235*v*maxval+d/2)/d;
+}
+
+void td_set_shadow_lift(bool lift)
+{
+    if (!lift) {
+        for (unsigned i=0;i<2048;++i) tone_rg[i]=i<<5;
+        for (unsigned i=0;i<32;++i) tone_b[i]=i;
+        return;
+    }
+    for (unsigned i=0;i<2048;++i)
+        tone_rg[i]=(tone(i>>6,31)<<11)|(tone(i&63,63)<<5);
+    for (unsigned i=0;i<32;++i) tone_b[i]=tone(i,31);
+}
+#endif
+
+static inline uint16_t output_pixel(uint16_t c)
+{
+#ifdef LAKESHARK_XASH_TDISPLAY
+    return tone_rg[c>>5]|tone_b[c&31];
+#else
+    return c;
+#endif
+}
+
 static void convert_rows(void *context, int begin, int end)
 {
     (void)context;
@@ -286,10 +346,10 @@ static void convert_rows(void *context, int begin, int end)
         int x = 0;
         for (; x + 1 < convert_job.width; x += 2) {
             const uint16_t a = src[x], b = src[x + 1];
-            dst[x] = major[a >> 8] | minor[a & 255];
-            dst[x + 1] = major[b >> 8] | minor[b & 255];
+            dst[x] = output_pixel(major[a >> 8] | minor[a & 255]);
+            dst[x + 1] = output_pixel(major[b >> 8] | minor[b & 255]);
         }
-        if (x < convert_job.width) dst[x] = major[src[x] >> 8] | minor[src[x] & 255];
+        if (x < convert_job.width) dst[x] = output_pixel(major[src[x] >> 8] | minor[src[x] & 255]);
     }
 }
 
@@ -297,6 +357,9 @@ static void convert_rows(void *context, int begin, int end)
 void xash_convert_screen(uint16_t *dst, int dst_stride, const uint16_t *src, int src_stride,
                          int width, int height, const uint16_t *major, const uint16_t *minor)
 {
+#ifdef LAKESHARK_XASH_TDISPLAY
+    if (!tone_b[31]) td_set_shadow_lift(true);
+#endif
     convert_job.dst = dst;
     convert_job.src = src;
     convert_job.major = major;
@@ -410,6 +473,13 @@ void SW_UnlockBuffer(void)
 #endif
     const bool first_active = cls.state == ca_active && !active_frame_logged;
     const bool first_menu = menu_visible && !menu_frame_logged;
+#ifdef LAKESHARK_XASH_TDISPLAY
+    if (cls.state == ca_active && par_worker && !polling_touch) {
+        par_job.fn = NULL;
+        polling_touch = true;
+        xTaskNotifyGive(par_worker);
+    }
+#endif
     XASH_PROFILE(PROFILE_DISPLAY, presented = game_display_present());
     if ((first_active || first_menu) && presented == ESP_OK) {
         presented = game_display_wait_visible();

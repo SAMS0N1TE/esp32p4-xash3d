@@ -21,9 +21,16 @@
 #include "hal/dw_gdma_ll.h"
 #include "sdkconfig.h"
 #include <stdatomic.h>
+#ifdef LAKESHARK_XASH_TDISPLAY
+#include "tdisplay.h"
+enum { LCD_WIDTH = TD_H, LCD_HEIGHT = TD_W };
+#define LCD_MHZ 48
+#else
+#define LCD_MHZ CONFIG_LS_GAME_DPI_CLOCK_MHZ
 #include "waveshare43_panel.inc"
 
 enum { LCD_WIDTH = 480, LCD_HEIGHT = 800, LCD_BL = GPIO_NUM_26, LCD_RST = GPIO_NUM_27 };
+#endif
 static const char *TAG = "game_display";
 static esp_lcd_panel_handle_t panel;
 static uint16_t *draw_pixels[2];
@@ -49,6 +56,9 @@ static bool IRAM_ATTR on_refresh(esp_lcd_panel_handle_t lcd,
 
 static esp_err_t panel_init(void)
 {
+#ifdef LAKESHARK_XASH_TDISPLAY
+    return td_panel(&panel);
+#else
     const ledc_timer_config_t backlight_timer = {
         .speed_mode = LEDC_LOW_SPEED_MODE, .timer_num = LEDC_TIMER_1,
         .duty_resolution = LEDC_TIMER_10_BIT, .freq_hz = 5000, .clk_cfg = LEDC_AUTO_CLK,
@@ -95,6 +105,7 @@ static esp_err_t panel_init(void)
     ESP_RETURN_ON_ERROR(esp_lcd_new_panel_st7701(io, &panel_cfg, &panel), TAG, "ST7701");
     ESP_RETURN_ON_ERROR(esp_lcd_panel_reset(panel), TAG, "panel reset");
     return esp_lcd_panel_init(panel);
+#endif
 }
 
 static esp_err_t presenter_init(void)
@@ -103,8 +114,13 @@ static esp_err_t presenter_init(void)
     // Give those reads priority over competing PSRAM traffic from PPA and map loads.
     axi_icm_ll_set_dw_gdma_qos_arbiter_prio(DW_GDMA_LL_MASTER_PORT_MEMORY, 0, 8);
     ESP_RETURN_ON_ERROR(panel_init(), TAG, "panel init");
+#ifdef LAKESHARK_XASH_TDISPLAY
+    ESP_RETURN_ON_ERROR(esp_lcd_dpi_panel_get_frame_buffer(panel, 1, &scanout[0]),
+                        TAG, "panel buffer");
+#else
     ESP_RETURN_ON_ERROR(esp_lcd_dpi_panel_get_frame_buffer(panel, 2, &scanout[0], &scanout[1]),
                         TAG, "panel buffers");
+#endif
     for (unsigned i = 0; i < 2; ++i) {
         draw_pixels[i] = heap_caps_aligned_calloc(CONFIG_CACHE_L2_CACHE_LINE_SIZE,
                                                 GAME_WIDTH * GAME_HEIGHT,
@@ -145,19 +161,27 @@ esp_err_t game_display_init(void)
 
 esp_err_t game_display_brightness(unsigned percent)
 {
+#ifdef LAKESHARK_XASH_TDISPLAY
+    return td_brightness(percent);
+#else
     if (percent > 100) return ESP_ERR_INVALID_ARG;
     ESP_RETURN_ON_ERROR(ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, 1023 * percent / 100),
                         TAG, "backlight duty");
     ESP_RETURN_ON_ERROR(ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0),
                         TAG, "apply backlight duty");
     return gpio_hold_dis(LCD_BL);
+#endif
 }
 
 esp_err_t game_display_blank_for_restart(void)
 {
+#ifdef LAKESHARK_XASH_TDISPLAY
+    return td_brightness(0);
+#else
     // The GPIO matrix inverts the channel output, so LEDC idle-low turns the backlight off.
     ESP_RETURN_ON_ERROR(ledc_stop(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, 0), TAG, "blank backlight");
     return gpio_hold_en(LCD_BL);
+#endif
 }
 
 uint16_t *game_display_buffer(void)
@@ -177,7 +201,11 @@ static esp_err_t present_slot(unsigned source)
 {
     esp_err_t status = wait_for_scanout();
     if (status != ESP_OK) return status;
+#ifdef LAKESHARK_XASH_TDISPLAY
+    const unsigned back = 0;
+#else
     unsigned back = front ^ 1;
+#endif
     const ppa_srm_oper_config_t op = {
         .in = {
             .buffer = draw_pixels[source], .pic_w = GAME_WIDTH, .pic_h = GAME_HEIGHT,
@@ -186,14 +214,34 @@ static esp_err_t present_slot(unsigned source)
         .out = {
             .buffer = scanout[back], .buffer_size = LCD_WIDTH * LCD_HEIGHT * 2,
             .pic_w = LCD_WIDTH, .pic_h = LCD_HEIGHT, .srm_cm = PPA_SRM_COLOR_MODE_RGB565,
+#ifdef LAKESHARK_XASH_TDISPLAY
+            .block_offset_x = TD_TOP, .block_offset_y = TD_SIDE,
+#endif
         },
         .rotation_angle = PPA_SRM_ROTATION_ANGLE_90,
+#ifdef LAKESHARK_XASH_TDISPLAY
+        .scale_x = (float)TD_VIEW_W / GAME_WIDTH, .scale_y = (float)TD_VIEW_H / GAME_HEIGHT,
+        .mode = PPA_TRANS_MODE_BLOCKING,
+#else
         .scale_x = (float)LCD_HEIGHT / GAME_WIDTH,
         .scale_y = (float)LCD_WIDTH / GAME_HEIGHT, .mode = PPA_TRANS_MODE_BLOCKING,
+#endif
     };
+#ifdef LAKESHARK_XASH_TDISPLAY
+    // A second 568x1232 scanout costs 1.33 MiB. The PPA writes in native
+    // scan direction, with 166 blank lines before the game viewport.
+    // Start on a fresh DMA EOF to stay ahead of the next scan.
+    xSemaphoreTake(refresh, 0);
+    if (xSemaphoreTake(refresh, pdMS_TO_TICKS(90)) != pdTRUE) return ESP_ERR_TIMEOUT;
+#endif
     int64_t start = esp_timer_get_time();
     ESP_RETURN_ON_ERROR(ppa_do_scale_rotate_mirror(scaler, &op), TAG, "rotate and scale");
     atomic_store_explicit(&scale_us, esp_timer_get_time() - start, memory_order_relaxed);
+#ifdef LAKESHARK_XASH_TDISPLAY
+    td_draw_text(scanout[back], source);
+    // The DSI controller continuously scans its only buffer.
+    return ESP_OK;
+#else
     ESP_RETURN_ON_ERROR(esp_lcd_panel_draw_bitmap(panel, 0, 0, LCD_WIDTH, LCD_HEIGHT,
                                                 scanout[back]), TAG, "queue scanout");
     front = back;
@@ -201,6 +249,7 @@ static esp_err_t present_slot(unsigned source)
     xSemaphoreTake(refresh, 0);
     awaiting_refresh = true;
     return wait_for_scanout();
+#endif
 }
 
 static void presenter_task(void *unused)
@@ -209,7 +258,7 @@ static void presenter_task(void *unused)
     presenter_result = init;
     if (init == ESP_OK)
         ESP_LOGI(TAG, "LCD %d MHz, scanout and buffer submission on core %d",
-                 CONFIG_LS_GAME_DPI_CLOCK_MHZ, xPortGetCoreID());
+                 LCD_MHZ, xPortGetCoreID());
     xSemaphoreGive(presenter_idle);
     if (init != ESP_OK) {
         vTaskDelete(NULL);
@@ -228,6 +277,9 @@ esp_err_t game_display_present(void)
        Once it has been displayed, hand the presenter the just-drawn buffer. */
     if (xSemaphoreTake(presenter_idle, pdMS_TO_TICKS(120)) != pdTRUE) return ESP_ERR_TIMEOUT;
     esp_err_t previous = presenter_result;
+#ifdef LAKESHARK_XASH_TDISPLAY
+    td_submit_text(draw_slot);
+#endif
     queued_slot = draw_slot;
     draw_slot ^= 1;
     xSemaphoreGive(pending);
@@ -244,6 +296,27 @@ esp_err_t game_display_wait_visible(void)
     xSemaphoreGive(presenter_idle);
     return result;
 }
+
+#if defined(LAKESHARK_XASH_TDISPLAY) && defined(LAKESHARK_XASH_DIAGNOSTICS)
+#include "driver/uart.h"
+#include "esp_cache.h"
+
+// Sample the panel buffer, including its controls, after the presenter has
+// finished and while the only producer (this game thread) is stopped.
+void td_capture_scanout(void)
+{
+    if (!display_ready || game_display_wait_visible() != ESP_OK) return;
+    uint16_t *fb = scanout[front];
+    if (esp_cache_msync(fb, TD_W*TD_H*2, ESP_CACHE_MSYNC_FLAG_DIR_M2C) != ESP_OK) return;
+    uint16_t row[TD_W/4];
+    const char header[] = "PANEL565 308 142\n";
+    uart_write_bytes(UART_NUM_0,header,sizeof(header)-1);
+    for (int y=2; y<TD_H; y+=4) {
+        for (int x=2; x<TD_W; x+=4) row[x/4]=fb[(TD_W-1-x)*TD_H+y];
+        uart_write_bytes(UART_NUM_0,row,sizeof(row));
+    }
+}
+#endif
 
 unsigned game_display_scale_us(void)
 {

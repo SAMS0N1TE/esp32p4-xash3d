@@ -9,6 +9,8 @@
 </p>
 
 <p align="center">
+  <strong><a href="integrations/lakeshark/INSTALL.md">T-Display walkthrough</a></strong>
+  &nbsp;·&nbsp;
   <strong><a href="#build">Build</a></strong>
   &nbsp;·&nbsp;
   <strong><a href="#play">Play</a></strong>
@@ -17,6 +19,21 @@
   &nbsp;·&nbsp;
   <strong><a href="THIRD_PARTY.md">Licenses</a></strong>
 </p>
+
+---
+
+## T-Display-P4 AMOLED
+
+<p>
+  <img src="assets/tdisplay/title-v1.png" width="308" alt="Half-Life title menu on the T-Display-P4">
+  <img src="assets/tdisplay/pause-v1.png" width="308" alt="Touch pause menu with Options and Save Game">
+</p>
+
+Launch Half-Life from LakeShark. Drag to look, tap with two fingers to pause and use the LilyGO keyboard to move. Pick Fast, Balanced or Quality in **Options**.
+
+**[Install from your Steam copy](integrations/lakeshark/INSTALL.md)** · [Build for the T-Display](integrations/lakeshark/README.md)
+
+Requires a supported LakeShark launcher and rollback bootloader. The Waveshare flashing commands below will overwrite LakeShark.
 
 ---
 
@@ -73,7 +90,9 @@ cmake --build build-hlsdk --target client server
 python half-life/link_hlsdk.py ../hlsdk-portable build-hlsdk build-hlsdk-modules
 ```
 
-Firmware, then flash:
+**T-Display-P4 owners, stop here.** Continue with the [T-Display build](integrations/lakeshark/README.md#build-the-game).
+
+Waveshare 4.3-inch firmware and flash:
 
 ```powershell
 $r = (Get-Location).Path
@@ -108,6 +127,8 @@ python tools/verify_half_life_frames.py PORT build-db/frames
 Use `--memory color` or `--memory depth` to test one buffer in internal RAM. For RGB565 comparisons, run the frame check again with a new output directory and `--reference build-db/frames/SHA256SUMS`.
 
 ## Play
+
+For the T-Display, see [keyboard and touch controls](integrations/lakeshark/INSTALL.md#3-take-the-tram). The Waveshare handheld uses the TK21 layout below.
 
 <table>
   <thead><tr><th></th><th>One stick</th><th>Two sticks</th></tr></thead>

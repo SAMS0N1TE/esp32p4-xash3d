@@ -1,4 +1,12 @@
 #include "rom_guard.h"
+#ifdef LAKESHARK_XASH_TDISPLAY
+#include "tdisplay.h"
+#define GAME_SLOT ESP_PARTITION_SUBTYPE_APP_OTA_1
+#define HOME_SLOT ESP_PARTITION_SUBTYPE_APP_OTA_0
+#else
+#define GAME_SLOT ESP_PARTITION_SUBTYPE_APP_OTA_0
+#define HOME_SLOT ESP_PARTITION_SUBTYPE_APP_FACTORY
+#endif
 #include "common.h"
 #include "deathmatch_esp32.h"
 #include "display.h"
@@ -84,14 +92,22 @@ void xash_register_launch_commands(void)
 static void return_to_library(void)
 {
     const esp_partition_t *library =
-        esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_FACTORY, NULL);
+        esp_partition_find_first(ESP_PARTITION_TYPE_APP, HOME_SLOT, NULL);
+#ifdef LAKESHARK_XASH_TDISPLAY
+    // A trial image stays pending. A reset hands control back to the
+    // previously valid slot without scheduling a new trial of LakeShark.
+    esp_ota_img_states_t state;
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    if (library && running && esp_ota_get_state_partition(running, &state) == ESP_OK &&
+        state == ESP_OTA_IMG_PENDING_VERIFY) lakeshark_switch_apps();
+#endif
     if (library && esp_ota_set_boot_partition(library) == ESP_OK) lakeshark_switch_apps();
     ESP_LOGE("lakeshark_half_life", "Could not return to the LakeShark library");
 }
 
 void xash_quit_to_library(void)
 {
-    if (esp_ota_get_running_partition()->subtype != ESP_PARTITION_SUBTYPE_APP_OTA_0) return;
+    if (esp_ota_get_running_partition()->subtype != GAME_SLOT) return;
     if (host.type == HOST_NORMAL && host.status != HOST_ERR_FATAL) Host_WriteConfig();
     ESP_LOGI("lakeshark_half_life", "Returning to the LakeShark library");
     return_to_library();
@@ -108,13 +124,17 @@ void xash_recover_fatal(void)
 {
     // A fatal allocator error cannot safely walk the same heap during shutdown.
     // The panic reset lets the installed app return to LakeShark on its next boot.
-    if (esp_ota_get_running_partition()->subtype == ESP_PARTITION_SUBTYPE_APP_OTA_0) abort();
+    if (esp_ota_get_running_partition()->subtype == GAME_SLOT) abort();
 }
 
 static void run_game(void)
 {
     const char *tag = "lakeshark_half_life";
     xash_mark_game_thread();
+#ifdef LAKESHARK_XASH_TDISPLAY
+    if (td_power() != ESP_OK || td_touch_init() != ESP_OK) return;
+    td_keyboard_init();
+#endif
     // Map loads read many small FatFs sectors. High speed halves each transfer.
     esp_err_t mount = waveshare_p4_sd_mount_at(XASH_ASSET_ROOT, 48, WAVESHARE_P4_SD_KHZ_HIGHSPEED);
     if (mount != ESP_OK) {
@@ -134,6 +154,14 @@ static void run_game(void)
     ESP_LOGI(tag, "SD assets c0a0.bsp=%ld halflife.wad=%ld", map_bytes, wad_bytes);
     if (stat(XASH_ASSET_ROOT "/valve", &asset) != 0 || !S_ISDIR(asset.st_mode)) {
         ESP_LOGE(tag, "Missing valve directory at the card root");
+        return;
+    }
+#endif
+#ifdef LAKESHARK_XASH_TDISPLAY
+    struct stat retail;
+    if (stat(XASH_ASSET_ROOT "/valve/maps/c0a0.bsp", &retail) != 0 ||
+        stat(XASH_ASSET_ROOT "/valve/halflife.wad", &retail) != 0) {
+        ESP_LOGE(tag, "Missing valve/maps/c0a0.bsp or valve/halflife.wad");
         return;
     }
 #endif
@@ -176,7 +204,7 @@ static void run_game(void)
     char *maxplayers = "1";
     bool start_game = true;
     bool silent = false;
-#ifdef LAKESHARK_XASH_MAINUI
+#if defined(LAKESHARK_XASH_MAINUI) || defined(LAKESHARK_XASH_TDISPLAY)
     start_game = false;
 #endif
 #ifdef LAKESHARK_XASH_DIAGNOSTICS
@@ -233,8 +261,24 @@ static void run_game(void)
         }
     }
 #endif
+    char *launch = "+map";
+    char *target = start_map;
+#ifdef LAKESHARK_XASH_TDISPLAY
+    char saved_game[64];
+    if (!start_game) {
+        switch (td_title(saved_game, sizeof(saved_game))) {
+        case 0: break;
+        case 1: launch = "+load"; target = saved_game; break;
+        case 2: target = "t0a0"; break;
+        default:
+            ESP_LOGI(tag, "Returning to the LakeShark library");
+            return;
+        }
+        start_game = true;
+    }
+#endif
     retail_menu = !start_game;
-    char *args[40] = {
+    char *args[48] = {
         "xash", "-dev", "1", "-noch", "-rodir", XASH_ASSET_ROOT, "-noip", "-noip6",
         "-nointro", "-ref", "soft", "-width", STRING(LAKESHARK_RENDER_WIDTH),
         "-height", STRING(LAKESHARK_RENDER_HEIGHT),
@@ -243,6 +287,9 @@ static void run_game(void)
         "+con_notifytime", "0",
         // Mix past slow frames (4-13 FPS). The default 0.12 s leaves gaps on any longer frame.
         "+_snd_mixahead", "0.3",
+#ifdef LAKESHARK_XASH_TDISPLAY
+        "+gamma", "3", "+brightness", "1.6",
+#endif
 #if LAKESHARK_RENDER_WIDTH == 200
         // Fit the game's 320-pixel HUD layout inside the 200-pixel renderer.
         "+hud_scale_minimal_width", "320", "+hud_scale", "0.625",
@@ -254,8 +301,8 @@ static void run_game(void)
     int argc = 0;
     while (args[argc]) ++argc;
     if (start_game) {
-        args[argc++] = "+map";
-        args[argc++] = start_map;
+        args[argc++] = launch;
+        args[argc++] = target;
     }
     if (silent) args[argc++] = "-nosound";
     if (mkdir(xash_save_root, 0777) != 0 && errno != EEXIST) {
@@ -284,7 +331,15 @@ void app_main(void)
     lakeshark_rom_guard_init();
 #endif
     const esp_partition_t *running = esp_ota_get_running_partition();
-    const bool launched_from_library = running->subtype == ESP_PARTITION_SUBTYPE_APP_OTA_0;
+    const bool launched_from_library = running->subtype == GAME_SLOT;
+#ifdef LAKESHARK_XASH_TDISPLAY
+    // With 512 KiB of L2, reserve internal heap for DMA and task control.
+    heap_caps_malloc_extmem_enable(0);
+    if (!launched_from_library) {
+        ESP_LOGE("tdp4", "Install only in ota_1 alongside a valid ota_0");
+        return;
+    }
+#endif
     const esp_reset_reason_t reason = esp_reset_reason();
     const bool crashed = reason == ESP_RST_PANIC || reason == ESP_RST_INT_WDT ||
                          reason == ESP_RST_TASK_WDT || reason == ESP_RST_WDT;
